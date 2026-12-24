@@ -2638,6 +2638,18 @@ func providerChangedPathForceParse(
 			parser.IsGeminiProjectMetadataFile(eventPath) {
 			return false
 		}
+		// Antigravity CLI history.jsonl and cache/last_conversations.json
+		// writes fan out to every session under the root. Each session's
+		// composite hash covers its relevant history rows and resolved
+		// workspace, so hash-aware freshness re-parses only affected
+		// sessions instead of rewriting every archived session (and
+		// bumping local_modified_at mid-extraction) on every CLI turn.
+		// Remove events keep the force so deletion still re-emits.
+		if eventKind != "remove" &&
+			agent == parser.AgentAntigravityCLI &&
+			parser.IsAntigravityCLISharedMetadataFile(eventPath) {
+			return false
+		}
 		// A Hermes/Augure Desktop state.db event's orphan-transcript
 		// fallback surfaces every transcript whose session currently has
 		// no row, including one that was never a member and so is
@@ -8639,7 +8651,7 @@ func (e *Engine) providerDBBackedSourceFresh(ctx context.Context,
 	}
 	statsMatch := storedMtime == fingerprint.MTimeNS
 	if !statsMatch &&
-		(fingerprint.Hash == "" || !providerFingerprintHashEstablishesFreshness(agent)) {
+		(storedMtime == 0 || fingerprint.Hash == "" || !providerFingerprintHashEstablishesFreshness(agent)) {
 		return false
 	}
 	required := !statsMatch
@@ -10956,7 +10968,7 @@ func (e *Engine) providerSourceUnchangedInDB(
 		return false
 	}
 	statsMatch := storedSize == fingerprint.Size && storedMtime == fingerprint.MTimeNS
-	if !statsMatch && (fingerprint.Hash == "" ||
+	if !statsMatch && (storedMtime == 0 || fingerprint.Hash == "" ||
 		(!providerFingerprintHashEstablishesFreshness(agent) && !parser.HasOpenCodeStorageFingerprint(fingerprint.Hash))) {
 		return false
 	}
@@ -11050,7 +11062,8 @@ func providerSourceMetadataFresh(stored db.VirtualContainerMemberFreshness) bool
 
 func providerFingerprintMatchesStored(agent parser.AgentType, fingerprint parser.SourceFingerprint, size, mtime int64, hash string, required bool) bool {
 	if size != fingerprint.Size || mtime != fingerprint.MTimeNS {
-		return fingerprint.Hash != "" &&
+		return mtime != 0 &&
+			fingerprint.Hash != "" &&
 			(providerFingerprintHashEstablishesFreshness(agent) || parser.HasOpenCodeStorageFingerprint(fingerprint.Hash)) &&
 			hash == fingerprint.Hash
 	}
@@ -11106,12 +11119,17 @@ func (e *Engine) providerFingerprintHashMatchesDB(ctx context.Context,
 // invalidates every member's stat identity; the per-member hash covers the
 // member's full parse input (session row, messages, selected transcript), so
 // a matching stored hash bounds re-parse and rewrite work to the changed
-// members instead of the whole archive. Providers whose fingerprint stat is
-// per-source stay stat-gated: a stat mismatch there means real change.
+// members instead of the whole archive. Antigravity CLI folds shared root
+// files (history.jsonl and cache/last_conversations.json) into every session's
+// effective size/mtime, while its composite hash covers every per-session
+// input (source, WAL, sidecar, brain files, relevant history rows, workspace,
+// and summary digest). Providers whose fingerprint stat is per-source stay
+// stat-gated: a stat mismatch there means real change.
 func providerFingerprintHashEstablishesFreshness(agent parser.AgentType) bool {
 	return agent == parser.AgentHermes ||
 		agent == parser.AgentAugureDesktop ||
-		agent == parser.AgentFreebuffDesktop
+		agent == parser.AgentFreebuffDesktop ||
+		agent == parser.AgentAntigravityCLI
 }
 
 // shouldSkipByPath checks file size and mtime against what is

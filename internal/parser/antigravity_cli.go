@@ -1531,15 +1531,25 @@ func antigravityCompositeHashWithExtra(
 }
 
 func antigravityCLICompositeHash(ctx context.Context, path, id, workspace string, rewritePath func(string) string) (string, error) {
+	root := filepath.Dir(filepath.Dir(path))
+	rawID := strings.TrimPrefix(id, antigravityImplicitTag)
+	summaries := loadAntigravitySummaries(ctx, root)
+	effectiveWorkspace := workspace
+	if effectiveWorkspace == "" {
+		effectiveWorkspace = summaries.byID[rawID].workspace
+	}
 	hash, err := antigravityCompositeHashWithExtra(
 		path,
 		antigravityCLIProviderCompanionPaths(path),
 		rewritePath,
 		func(h interface{ Write([]byte) (int, error) }) error {
 			if err := addAntigravityCLIHistoryFingerprintPart(
+				ctx,
 				h,
-				filepath.Join(filepath.Dir(filepath.Dir(path)), "history.jsonl"),
-				strings.TrimPrefix(id, antigravityImplicitTag),
+				path,
+				filepath.Join(root, "history.jsonl"),
+				rawID,
+				effectiveWorkspace,
 			); err != nil {
 				return err
 			}
@@ -1559,8 +1569,7 @@ func antigravityCLICompositeHash(ctx context.Context, path, id, workspace string
 	if err != nil {
 		return "", err
 	}
-	summaries := loadAntigravitySummaries(ctx, filepath.Dir(filepath.Dir(path)))
-	return antigravityHashWithSummary(hash, summaries.fingerprintDigest(strings.TrimPrefix(id, antigravityImplicitTag))), nil
+	return antigravityHashWithSummary(hash, summaries.fingerprintDigest(rawID)), nil
 }
 
 func antigravityCLIProviderCompanionPaths(path string) []string {
@@ -1576,10 +1585,89 @@ func antigravityCLIProviderCompanionPaths(path string) []string {
 	return filtered
 }
 
-func addAntigravityCLIHistoryFingerprintPart(
+type antigravityUntaggedFallbackCandidate struct {
+	line        []byte
+	normDisplay string
+	ts          time.Time
+}
+
+type antigravityCLIUserTurn struct {
+	text string
+	ts   time.Time
+}
+
+type antigravityCLIFallbackMatcher struct {
+	prompts map[string]struct{}
+	times   []time.Time
+}
+
+func (m *antigravityCLIFallbackMatcher) add(text string, ts, fallbackTime time.Time) {
+	if text == "" {
+		return
+	}
+	addPrompt := func(s string) {
+		norm := strings.ToLower(strings.Join(strings.Fields(s), " "))
+		if len(norm) < 3 {
+			return
+		}
+		if m.prompts == nil {
+			m.prompts = make(map[string]struct{})
+		}
+		m.prompts[norm] = struct{}{}
+	}
+	addPrompt(text)
+	if extracted := extractAntigravityCLIUserRequest(text); extracted != text {
+		addPrompt(extracted)
+	}
+	if ts.IsZero() {
+		ts = fallbackTime
+	}
+	if !ts.IsZero() {
+		m.times = append(m.times, ts)
+	}
+}
+
+func (m *antigravityCLIFallbackMatcher) matches(normDisplay string, ts time.Time) bool {
+	if m == nil || len(m.prompts) == 0 {
+		return false
+	}
+	if _, ok := m.prompts[normDisplay]; !ok {
+		return false
+	}
+	for _, candidate := range m.times {
+		diff := ts.Sub(candidate)
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff <= antigravityHistoryFallbackWindow {
+			return true
+		}
+	}
+	return false
+}
+
+func writeAntigravityHistoryFingerprintLine(
 	h interface{ Write([]byte) (int, error) },
+	label string,
+	line []byte,
+) error {
+	if _, err := fmt.Fprintf(h, "%s\x00%d\x00", label, len(line)); err != nil {
+		return err
+	}
+	if _, err := h.Write(line); err != nil {
+		return err
+	}
+	_, err := h.Write([]byte{0})
+	return err
+}
+
+func addAntigravityCLIHistoryFingerprintPart(
+	ctx context.Context,
+	h interface{ Write([]byte) (int, error) },
+	sourcePath string,
 	historyPath string,
 	id string,
+	workspace string,
 ) error {
 	f, err := os.Open(historyPath)
 	if err != nil {
@@ -1589,6 +1677,9 @@ func addAntigravityCLIHistoryFingerprintPart(
 		return fmt.Errorf("open %s: %w", historyPath, err)
 	}
 	defer f.Close()
+
+	var taggedTurns []antigravityCLIUserTurn
+	var fallbackCandidates []antigravityUntaggedFallbackCandidate
 
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
@@ -1601,26 +1692,201 @@ func addAntigravityCLIHistoryFingerprintPart(
 		if cid != "" && cid != id {
 			continue
 		}
-		label := "history"
-		if cid == "" {
-			// Untagged rows are used by the project fallback matcher, whose
-			// source cannot be known from the row alone.
-			label = "history-untagged"
+		if cid == id {
+			if err := writeAntigravityHistoryFingerprintLine(h, "history", line); err != nil {
+				return err
+			}
+			if workspace == "" {
+				if display := gjson.GetBytes(line, "display").Str; display != "" {
+					taggedTurns = append(taggedTurns, antigravityCLIUserTurn{
+						text: display,
+						ts:   time.UnixMilli(gjson.GetBytes(line, "timestamp").Int()),
+					})
+				}
+			}
+			continue
 		}
-		if _, err := fmt.Fprintf(h, "%s\x00%d\x00", label, len(line)); err != nil {
-			return err
+
+		// Untagged rows (CLI 1.4.7+ omits conversationId) can only affect this
+		// session in two narrow ways:
+		//  1. Untagged no-tool-call nudge rows matching the session's workspace.
+		//  2. The workspace fallback matcher, which runs only when no
+		//     authoritative workspace exists and matches by normalized prompt
+		//     text and 60-second timestamp proximity.
+		display := gjson.GetBytes(line, "display").Str
+		if display == "" {
+			continue
 		}
-		if _, err := h.Write(line); err != nil {
-			return err
+		tsMS := gjson.GetBytes(line, "timestamp").Int()
+		if tsMS == 0 {
+			continue
 		}
-		if _, err := h.Write([]byte{0}); err != nil {
-			return err
+		rowWorkspace := gjson.GetBytes(line, "workspace").Str
+		if normalizedAntigravityPrompt(display) == antigravityCLINoToolCallNudge {
+			if workspace == "" || sameAntigravityWorkspace(rowWorkspace, workspace) {
+				if err := writeAntigravityHistoryFingerprintLine(h, "history-untagged", line); err != nil {
+					return err
+				}
+			}
+			continue
 		}
+		if workspace != "" || rowWorkspace == "" {
+			continue
+		}
+		normDisplay := strings.ToLower(strings.Join(strings.Fields(display), " "))
+		if len(normDisplay) < 3 {
+			continue
+		}
+		fallbackCandidates = append(fallbackCandidates, antigravityUntaggedFallbackCandidate{
+			line:        slices.Clone(line),
+			normDisplay: normDisplay,
+			ts:          time.UnixMilli(tsMS),
+		})
 	}
 	if err := sc.Err(); err != nil {
 		return fmt.Errorf("scan %s: %w", historyPath, err)
 	}
+	if len(fallbackCandidates) == 0 {
+		return nil
+	}
+	matcher, known := loadAntigravityCLIFallbackMatcher(ctx, sourcePath, id, taggedTurns)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for _, cand := range fallbackCandidates {
+		if !known || matcher.matches(cand.normDisplay, cand.ts) {
+			if err := writeAntigravityHistoryFingerprintLine(h, "history-untagged", cand.line); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
+}
+
+func loadAntigravityCLIFallbackMatcher(
+	ctx context.Context,
+	sourcePath string,
+	id string,
+	taggedTurns []antigravityCLIUserTurn,
+) (*antigravityCLIFallbackMatcher, bool) {
+	if ctx.Err() != nil {
+		return nil, false
+	}
+	info, err := os.Stat(sourcePath)
+	if err != nil {
+		return nil, false
+	}
+	fallbackTime := info.ModTime()
+	matcher := &antigravityCLIFallbackMatcher{}
+	for _, turn := range taggedTurns {
+		matcher.add(turn.text, turn.ts, fallbackTime)
+	}
+
+	root := filepath.Dir(filepath.Dir(sourcePath))
+	brainEntries, brainErr := readAntigravityBrainTranscript(
+		antigravityBrainTranscriptPath(root, id),
+	)
+	if brainErr != nil && !os.IsNotExist(brainErr) {
+		return nil, false
+	}
+	for _, step := range renderAntigravityBrainTranscriptSteps(brainEntries) {
+		if isAntigravityUserTurn(step.msg) {
+			matcher.add(step.msg.Content, step.msg.Timestamp, fallbackTime)
+		}
+	}
+
+	sidecarPath := strings.TrimSuffix(sourcePath, filepath.Ext(sourcePath)) + ".trajectory.json"
+	if tRes, tErr := parseAntigravityCLITrajectory(sidecarPath, nil); tErr == nil {
+		for _, msg := range tRes.messages {
+			if isAntigravityUserTurn(msg) {
+				matcher.add(msg.Content, msg.Timestamp, fallbackTime)
+			}
+		}
+	} else if !os.IsNotExist(tErr) {
+		return nil, false
+	}
+
+	if strings.HasSuffix(sourcePath, ".db") {
+		dbTurns, ok := loadAntigravityCLIDBUserTurns(ctx, sourcePath)
+		if !ok {
+			return nil, false
+		}
+		for _, turn := range dbTurns {
+			matcher.add(turn.text, turn.ts, fallbackTime)
+		}
+	}
+	return matcher, true
+}
+
+func antigravityDBStableSnapshot(path string) bool {
+	paths := []string{path}
+	if target, err := filepath.EvalSymlinks(path); err == nil && target != "" && target != path {
+		paths = append(paths, target)
+	}
+	for _, p := range paths {
+		if sqliteWALHasFrames(p + "-wal") {
+			return false
+		}
+		if _, err := os.Stat(p + "-journal"); !os.IsNotExist(err) {
+			return false
+		}
+	}
+	return true
+}
+
+func loadAntigravityCLIDBUserTurns(
+	ctx context.Context, path string,
+) ([]antigravityCLIUserTurn, bool) {
+	if ctx.Err() != nil {
+		return nil, false
+	}
+	db, err := openSQLiteReadOnly(path, sqliteReadOptions{
+		stableSnapshot: antigravityDBStableSnapshot(path),
+	})
+	if err != nil {
+		return nil, false
+	}
+	defer db.Close()
+
+	rows, err := db.QueryContext(ctx,
+		`SELECT idx, step_type, step_payload FROM steps WHERE step_type IN (0, 14) ORDER BY idx`,
+	)
+	if err != nil {
+		return nil, false
+	}
+	defer rows.Close()
+
+	var turns []antigravityCLIUserTurn
+	for rows.Next() {
+		var (
+			idx      int
+			stepType int
+			payload  []byte
+		)
+		if err := rows.Scan(&idx, &stepType, &payload); err != nil {
+			return nil, false
+		}
+		parsedStep, ok := newAntigravityStep(idx, stepType, payload)
+		if !ok {
+			continue
+		}
+		if input, ok := agProtoFind(parsedStep.fields, agStepUserInputField); ok {
+			text := antigravityUserInputText(parsedStep.fields)
+			if text == "" {
+				text = strings.TrimSpace(agProtoNestedString(input, agUserInputResponseField))
+			}
+			if text != "" {
+				turns = append(turns, antigravityCLIUserTurn{
+					text: text,
+					ts:   parsedStep.timestamp,
+				})
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false
+	}
+	return turns, true
 }
 
 func addAntigravityFingerprintPart(

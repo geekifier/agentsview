@@ -1332,3 +1332,154 @@ func TestSyncEngineAntigravityCLI_ToolOutputsPairWithCalls(t *testing.T) {
 	require.NotNil(t, sess)
 	assert.Equal(t, 1, sess.UserMessageCount)
 }
+
+// TestSyncEngineAntigravityCLI_UntaggedHistoryDoesNotInvalidateUnrelatedSessions
+// pins that appending an untagged prompt to history.jsonl neither reparses
+// unrelated Antigravity CLI sessions nor bumps their local_modified_at (which
+// would trip in-flight Recall extraction's snapshot bracket), while a matching
+// untagged fallback row still updates only its matching workspace-less session.
+func TestSyncEngineAntigravityCLI_UntaggedHistoryDoesNotInvalidateUnrelatedSessions(t *testing.T) {
+	t.Parallel()
+	env := setupSingleAgentTestEnv(t, parser.AgentAntigravityCLI)
+	const (
+		summaryID  = "11111111-aaaa-4bbb-8ccc-000000000001"
+		fallbackID = "22222222-aaaa-4bbb-8ccc-000000000002"
+		pendingID  = "33333333-aaaa-4bbb-8ccc-000000000003"
+	)
+	convDir := filepath.Join(env.antigravityCLIDir, "conversations")
+	require.NoError(t, os.MkdirAll(convDir, 0o755))
+
+	writeConv := func(id, prompt, reply string, ts uint64) {
+		t.Helper()
+		dbPath := filepath.Join(convDir, id+".db")
+		copyAntigravityCLITestSchemaTemplate(t, dbPath)
+		conn := openAntigravityCLITestDB(t, dbPath)
+		_, err := conn.ExecContext(t.Context(),
+			`INSERT INTO steps (idx, step_type, step_payload) VALUES (0, 14, ?)`,
+			antigravityCLIStepPayload(ts, 14, prompt))
+		require.NoError(t, err)
+		_, err = conn.ExecContext(t.Context(),
+			`INSERT INTO steps (idx, step_type, step_payload) VALUES (1, 15, ?)`,
+			antigravityCLIStepPayload(ts+10, 15, reply))
+		require.NoError(t, err)
+		require.NoError(t, conn.Close())
+	}
+
+	writeConv(summaryID, "Summarize project alpha", "Summary ready.", 1779000000)
+	writeConv(fallbackID, "Inspect beta service", "Beta looks healthy.", 1779001000)
+	writeConv(pendingID, "Deploy gamma worker", "Gamma deployed.", 1779002000)
+
+	testjsonl.WriteAntigravitySummaries(t, env.antigravityCLIDir, map[string]testjsonl.AntigravitySummary{
+		summaryID: {WorkspaceURIs: `["file:///tmp/proj-alpha"]`},
+	})
+
+	historyPath := filepath.Join(env.antigravityCLIDir, "history.jsonl")
+	initialHistory := `{"display":"Inspect beta service","timestamp":1779001005000,"workspace":"/tmp/proj-beta"}` + "\n"
+	require.NoError(t, os.WriteFile(historyPath, []byte(initialHistory), 0o600))
+
+	runSyncAndAssert(t, env.engine, sync.SyncStats{
+		TotalSessions: 3,
+		Synced:        3,
+		Anomalies:     agyCLIUnknownSchemaAnomaly(3),
+	})
+
+	summarySessionID := "antigravity-cli:" + summaryID
+	fallbackSessionID := "antigravity-cli:" + fallbackID
+	pendingSessionID := "antigravity-cli:" + pendingID
+	assertSessionProjectAndCwd(t, env.db, summarySessionID, "proj_alpha", "/tmp/proj-alpha")
+	assertSessionProjectAndCwd(t, env.db, fallbackSessionID, "proj_beta", "/tmp/proj-beta")
+	assertSessionProject(t, env.db, pendingSessionID, "")
+
+	// Pin earlier local_modified_at values so any rewrite is immediately visible,
+	// and open an in-flight Recall extraction bracket on summarySessionID.
+	const pinnedStamp = "2026-01-01T00:00:00.000Z"
+	require.NoError(t, env.db.Update(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(),
+			`UPDATE sessions SET local_modified_at = ? WHERE id IN (?, ?, ?)`,
+			pinnedStamp, summarySessionID, fallbackSessionID, pendingSessionID,
+		)
+		return err
+	}))
+
+	beforeSummary, err := env.db.GetSessionFull(t.Context(), summarySessionID)
+	require.NoError(t, err)
+	require.NotNil(t, beforeSummary)
+	require.NotNil(t, beforeSummary.LocalModifiedAt)
+	require.Equal(t, pinnedStamp, *beforeSummary.LocalModifiedAt)
+
+	_, err = env.db.EnsureExtractGeneration(t.Context(), db.ExtractGeneration{
+		Fingerprint: "fp-agy-test", Model: "test-model", Segmenter: "turns-v1",
+	})
+	require.NoError(t, err)
+	_, err = env.db.UpsertExtractProgress(t.Context(), db.ExtractProgressUpsert{
+		SessionID: summarySessionID, Fingerprint: "fp-agy-test",
+		ContentDigest: "digest-1", UnitsTotal: 1, StampedAt: time.Now(),
+	})
+	require.NoError(t, err)
+
+	// Append an unrelated untagged prompt to history.jsonl (as happens on every
+	// turn in an active Antigravity CLI session) and advance history.jsonl's mtime.
+	laterHistory := initialHistory +
+		`{"display":"Active session prompt in another workspace","timestamp":1790000000000,"workspace":"/tmp/proj-active"}` + "\n"
+	require.NoError(t, os.WriteFile(historyPath, []byte(laterHistory), 0o600))
+	later := time.Now().Add(time.Minute)
+	require.NoError(t, os.Chtimes(historyPath, later, later))
+
+	env.engine.SyncPaths([]string{historyPath})
+	runSyncAndAssert(t, env.engine, sync.SyncStats{
+		TotalSessions: 3,
+		Synced:        0,
+		Skipped:       3,
+	})
+
+	for _, id := range []string{summarySessionID, fallbackSessionID, pendingSessionID} {
+		sess, getErr := env.db.GetSessionFull(t.Context(), id)
+		require.NoError(t, getErr)
+		require.NotNil(t, sess)
+		require.NotNil(t, sess.LocalModifiedAt)
+		assert.Equal(t, pinnedStamp, *sess.LocalModifiedAt,
+			"unrelated untagged history row must not rewrite %s", id)
+	}
+
+	// The in-flight Recall extraction unit bracketed before the history.jsonl
+	// write must still commit without ErrExtractSessionDrifted.
+	inserted, err := env.db.CommitExtractedUnit(t.Context(), db.ExtractUnitCommit{
+		SessionID:          summarySessionID,
+		Fingerprint:        "fp-agy-test",
+		Digest:             "digest-1",
+		Cursor:             0,
+		ScanVersions:       []string{beforeSummary.SecretsRulesVersion},
+		MessageCount:       beforeSummary.MessageCount,
+		TranscriptRevision: beforeSummary.TranscriptRevision,
+		LocalModifiedAt:    beforeSummary.LocalModifiedAt,
+		EndedAt:            beforeSummary.EndedAt,
+		Entries: []db.RecallEntry{{
+			ID: "entry-agy-1", Type: "fact", ReviewState: "unreviewed_auto",
+			Title: "Alpha summary", Body: "Alpha was summarized.",
+			SourceSessionID: summarySessionID, SourceRunID: "fp-agy-test",
+		}},
+	})
+	require.NoError(t, err, "in-flight Recall extraction must survive unrelated untagged history.jsonl writes")
+	assert.Equal(t, 1, inserted)
+
+	// Appending a matching untagged fallback row for pendingSessionID must
+	// reparse only pendingSessionID while leaving summarySessionID and
+	// fallbackSessionID untouched.
+	matchedHistory := laterHistory +
+		`{"display":"Deploy gamma worker","timestamp":1779002010000,"workspace":"/tmp/proj-gamma"}` + "\n"
+	require.NoError(t, os.WriteFile(historyPath, []byte(matchedHistory), 0o600))
+	later2 := later.Add(time.Minute)
+	require.NoError(t, os.Chtimes(historyPath, later2, later2))
+
+	env.engine.SyncPaths([]string{historyPath})
+	assertSessionProjectAndCwd(t, env.db, pendingSessionID, "proj_gamma", "/tmp/proj-gamma")
+
+	for _, id := range []string{summarySessionID, fallbackSessionID} {
+		sess, getErr := env.db.GetSessionFull(t.Context(), id)
+		require.NoError(t, getErr)
+		require.NotNil(t, sess)
+		require.NotNil(t, sess.LocalModifiedAt)
+		assert.Equal(t, pinnedStamp, *sess.LocalModifiedAt,
+			"matching untagged history row for another session must not rewrite %s", id)
+	}
+}

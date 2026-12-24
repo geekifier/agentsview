@@ -919,7 +919,8 @@ func TestAntigravityCLIProviderFingerprintTracksSideInputs(t *testing.T) {
 			`"workspace":"/tmp/fallback"}`))
 	afterUntaggedHistory, err := provider.Fingerprint(t.Context(), source)
 	require.NoError(t, err)
-	assert.NotEqual(t, afterUnrelatedHistory.Hash, afterUntaggedHistory.Hash)
+	assert.Equal(t, afterUnrelatedHistory.Hash, afterUntaggedHistory.Hash,
+		"unrelated untagged history must not invalidate a session with an authoritative workspace")
 
 	mustWrite(t, filepath.Join(root, "brain", id, "task.md"), []byte("# Changed"))
 	afterBrain, err := provider.Fingerprint(t.Context(), source)
@@ -945,6 +946,128 @@ func TestAntigravityCLIProviderFingerprintTracksSideInputs(t *testing.T) {
 	afterImplicit, err := provider.Fingerprint(t.Context(), implicitSource)
 	require.NoError(t, err)
 	assert.NotEqual(t, beforeImplicit.Hash, afterImplicit.Hash)
+}
+
+func TestAntigravityCLIProviderFingerprintUntaggedHistoryScope(t *testing.T) {
+	t.Parallel()
+
+	t.Run("session with summary workspace ignores unrelated untagged rows but tracks same-workspace nudges", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		id := "11111111-2222-3333-4444-555555555551"
+		mustMkdir(t, filepath.Join(root, "conversations"))
+		createAntigravityTestDB(t, filepath.Join(root, "conversations", id+".db"))
+		testjsonl.WriteAntigravitySummaries(t, root, map[string]testjsonl.AntigravitySummary{
+			id: {WorkspaceURIs: `["file:///tmp/proj-a"]`},
+		})
+
+		provider, ok := NewProvider(AgentAntigravityCLI, ProviderConfig{Roots: []string{root}, Machine: "devbox"})
+		require.True(t, ok)
+		source, ok, err := provider.FindSource(t.Context(), FindSourceRequest{RawSessionID: id})
+		require.NoError(t, err)
+		require.True(t, ok)
+
+		baseline, err := provider.Fingerprint(t.Context(), source)
+		require.NoError(t, err)
+
+		// Ordinary untagged prompt (even matching prompt text and timestamp)
+		// cannot affect a session whose workspace is already authoritative.
+		historyPath := filepath.Join(root, "history.jsonl")
+		mustWrite(t, historyPath, []byte(
+			`{"display":"user prompt text goes here","timestamp":1779000010000,"workspace":"/tmp/proj-b"}`+"\n",
+		))
+		afterOrdinary, err := provider.Fingerprint(t.Context(), source)
+		require.NoError(t, err)
+		assert.Equal(t, baseline.Hash, afterOrdinary.Hash)
+
+		// Untagged no-tool-call nudge in a different workspace still cannot match.
+		otherNudge := fmt.Sprintf(`{"display":%q,"timestamp":1779000010000,"workspace":"/tmp/proj-b"}`+"\n", antigravityCLINoToolCallNudge)
+		mustWrite(t, historyPath, []byte(otherNudge))
+		afterOtherNudge, err := provider.Fingerprint(t.Context(), source)
+		require.NoError(t, err)
+		assert.Equal(t, baseline.Hash, afterOtherNudge.Hash)
+
+		// Untagged no-tool-call nudge in the same workspace can preserve a typed
+		// nudge turn, so it must change the fingerprint.
+		sameNudge := fmt.Sprintf(`{"display":%q,"timestamp":1779000010000,"workspace":"/tmp/proj-a"}`+"\n", antigravityCLINoToolCallNudge)
+		mustWrite(t, historyPath, []byte(otherNudge+sameNudge))
+		afterSameNudge, err := provider.Fingerprint(t.Context(), source)
+		require.NoError(t, err)
+		assert.NotEqual(t, baseline.Hash, afterSameNudge.Hash)
+	})
+
+	t.Run("workspace-less session only hashes matching untagged fallback rows", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		id := "22222222-3333-4444-5555-666666666662"
+		mustMkdir(t, filepath.Join(root, "conversations"))
+		// createAntigravityTestDB writes user prompt "user prompt text goes here" at ts 1779000000.
+		createAntigravityTestDB(t, filepath.Join(root, "conversations", id+".db"))
+
+		provider, ok := NewProvider(AgentAntigravityCLI, ProviderConfig{Roots: []string{root}, Machine: "devbox"})
+		require.True(t, ok)
+		source, ok, err := provider.FindSource(t.Context(), FindSourceRequest{RawSessionID: id})
+		require.NoError(t, err)
+		require.True(t, ok)
+
+		baseline, err := provider.Fingerprint(t.Context(), source)
+		require.NoError(t, err)
+
+		historyPath := filepath.Join(root, "history.jsonl")
+		unrelated := `{"display":"completely different prompt","timestamp":1779000005000,"workspace":"/tmp/other"}` + "\n" +
+			`{"display":"user prompt text goes here","timestamp":1779000120000,"workspace":"/tmp/outside-window"}` + "\n"
+		mustWrite(t, historyPath, []byte(unrelated))
+		afterUnrelated, err := provider.Fingerprint(t.Context(), source)
+		require.NoError(t, err)
+		assert.Equal(t, baseline.Hash, afterUnrelated.Hash,
+			"unrelated prompt or out-of-window untagged row must not change workspace-less session hash")
+
+		matching := unrelated + `{"display":"  User Prompt Text Goes Here  ","timestamp":1779000010000,"workspace":"/tmp/fallback-proj"}` + "\n"
+		mustWrite(t, historyPath, []byte(matching))
+		afterMatching, err := provider.Fingerprint(t.Context(), source)
+		require.NoError(t, err)
+		assert.NotEqual(t, baseline.Hash, afterMatching.Hash,
+			"matching untagged fallback row must change workspace-less session hash")
+
+		// Subsequent unrelated prompts must leave the matched hash stable.
+		withLaterPrompt := matching + `{"display":"later active session prompt","timestamp":1790000000000,"workspace":"/tmp/active"}` + "\n"
+		mustWrite(t, historyPath, []byte(withLaterPrompt))
+		afterLaterPrompt, err := provider.Fingerprint(t.Context(), source)
+		require.NoError(t, err)
+		assert.Equal(t, afterMatching.Hash, afterLaterPrompt.Hash)
+
+		// Adding a second ambiguous matching row must invalidate the hash so
+		// sync reparses and clears the now-ambiguous workspace.
+		ambiguous := withLaterPrompt + `{"display":"user prompt text goes here","timestamp":1779000010000,"workspace":"/tmp/other-proj"}` + "\n"
+		mustWrite(t, historyPath, []byte(ambiguous))
+		afterAmbiguous, err := provider.Fingerprint(t.Context(), source)
+		require.NoError(t, err)
+		assert.NotEqual(t, afterLaterPrompt.Hash, afterAmbiguous.Hash)
+	})
+
+	t.Run("empty implicit pb ignores untagged history rows", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		id := "33333333-4444-5555-6666-777777777773"
+		mustMkdir(t, filepath.Join(root, "implicit"))
+		mustWrite(t, filepath.Join(root, "implicit", id+".pb"), []byte("opaque-encrypted-pb"))
+
+		provider, ok := NewProvider(AgentAntigravityCLI, ProviderConfig{Roots: []string{root}, Machine: "devbox"})
+		require.True(t, ok)
+		source, ok, err := provider.FindSource(t.Context(), FindSourceRequest{RawSessionID: antigravityImplicitTag + id})
+		require.NoError(t, err)
+		require.True(t, ok)
+
+		baseline, err := provider.Fingerprint(t.Context(), source)
+		require.NoError(t, err)
+
+		mustWrite(t, filepath.Join(root, "history.jsonl"), []byte(
+			`{"display":"unrelated untagged prompt","timestamp":1790000000000,"workspace":"/tmp/active"}`+"\n",
+		))
+		after, err := provider.Fingerprint(t.Context(), source)
+		require.NoError(t, err)
+		assert.Equal(t, baseline.Hash, after.Hash)
+	})
 }
 
 func writeAntigravityIDEProviderFixture(t *testing.T, root, id string) {
