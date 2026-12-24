@@ -33,13 +33,12 @@ most one generation is *active* at a time; the lifecycle is
 `TurnsV1` derives units at user/assistant turn granularity: each non-system user
 message becomes one *intent* unit, and each run of assistant messages between
 user messages is packed into *action* units of at most `max_window_chars` code
-points. Runs additionally split at ordinal discontinuities: ingest filtering can
-drop rows after ordinals are assigned, and evidence provenance requires gap-free
-transcript ranges, so a unit spanning a missing row could never commit. Skipped
-system and empty rows still occupy their ordinals and keep a run contiguous.
-Derivation is deterministic — resume cursors index into the unit list and entry
-identity embeds the unit index, so replaying a session after a restart or
-upgrade must yield the same units in the same order.
+points. Runs pack across missing ordinals: ingest pairing drops user rows that
+carried only tool results without renumbering the rest, so most tool-calling
+turns are followed by a gap. Stored system and empty rows contribute no text and
+do not split a run either. Derivation is deterministic — resume cursors index
+into the unit list and entry identity embeds the unit index, so replaying a
+session after a restart or upgrade must yield the same units in the same order.
 
 ## Privacy boundary
 
@@ -229,10 +228,17 @@ Evidence provenance is bound at commit time through the recall evidence-window
 APIs: inside the unit-commit transaction, each cited ordinal range is rebuilt as
 a host-authorized window and its selection metadata — the host-derived content
 digest and stable endpoint source UUIDs — is stamped onto the evidence rows
-before `provenance_ok` entries are inserted. The evidence reconciler re-verifies
-exactly that digest on later transcript writes and resyncs, so untouched
-evidence survives coordinate shifts instead of being revoked for a missing
-digest.
+before `provenance_ok` entries are inserted. A window requires both endpoint
+rows but accepts missing ordinals between them. The commit therefore also
+compares the stored ordinals in the range with those the transcript read
+returned, so a row that vanished or appeared during the model call refuses the
+commit instead of being mistaken for an ingest gap. The evidence reconciler
+re-verifies exactly that digest on later transcript writes and resyncs, so
+untouched evidence survives coordinate shifts instead of being revoked for a
+missing digest. The digest covers every stored row in the range, so an edit,
+deletion, or insertion inside it revokes provenance. In-place message diffs that
+only append after the last stored row, without repeating a stored source UUID,
+skip that verification because they cannot affect an existing range.
 
 Entries also copy session context — project, cwd, git branch, agent — at insert
 time, and a metadata-only session update keeps the unit digest unchanged. A

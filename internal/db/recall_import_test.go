@@ -432,6 +432,56 @@ func TestImportAcceptedRecallEntriesJSONLRequireExistingSessionsRejectsMissingEv
 	assert.Nil(t, got)
 }
 
+func TestImportAcceptedRecallEntriesJSONLAllowsSparseInteriorOrdinals(t *testing.T) {
+	t.Parallel()
+	d := testDB(t)
+	insertSession(t, d, "s1", "agentsview")
+	msg5 := asstMsg("s1", 5, "[Read: main.go]")
+	msg5.HasToolUse = true
+	msg5.ToolCalls = []ToolCall{{
+		SessionID: "s1",
+		ToolName:  "Read",
+		Category:  "Read",
+		ToolUseID: "toolu_sparse",
+	}}
+	insertMessages(t, d,
+		asstMsg("s1", 3, "first step"),
+		msg5,
+		asstMsg("s1", 7, "done"),
+	)
+
+	input := strings.NewReader(`
+{"candidate_id":"m-sparse","type":"procedure","scope":"repository","title":"Inspect main.go before editing","body":"Read main.go before applying changes.","project":"agentsview","cwd":"/repo/agentsview","git_branch":"main","agent":"claude","session_id":"s1","label":"correct","transferable":true,"provenance_ok":true,"evidence":{"ordinal_start":3,"ordinal_end":7,"tool_use_id":"toolu_sparse"}}
+`)
+	res, err := d.ImportAcceptedRecallEntriesJSONLWithOptions(
+		t.Context(),
+		input,
+		RecallImportOptions{RequireExistingSessions: true},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.Imported)
+
+	got, err := d.GetRecallEntry(t.Context(), "m-sparse")
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Len(t, got.Evidence, 1)
+	assert.Equal(t, 3, got.Evidence[0].MessageStartOrdinal)
+	assert.Equal(t, 7, got.Evidence[0].MessageEndOrdinal)
+	assert.NotEmpty(t, got.Evidence[0].ContentDigest)
+
+	// Missing endpoint ordinal must still be rejected.
+	badInput := strings.NewReader(`
+{"candidate_id":"m-bad-end","type":"procedure","scope":"repository","title":"Bad end","body":"Missing endpoint.","project":"agentsview","cwd":"/repo/agentsview","git_branch":"main","agent":"claude","session_id":"s1","label":"correct","transferable":true,"provenance_ok":true,"evidence":{"ordinal_start":3,"ordinal_end":8}}
+`)
+	_, err = d.ImportAcceptedRecallEntriesJSONLWithOptions(
+		t.Context(),
+		badInput,
+		RecallImportOptions{RequireExistingSessions: true},
+	)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "source evidence s1:3-8 not found")
+}
+
 func TestImportAcceptedRecallEntriesJSONLRequireExistingSessionsValidatesEvidenceAndToolUse(t *testing.T) {
 	t.Parallel()
 	d := testDB(t)

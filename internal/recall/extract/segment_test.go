@@ -92,7 +92,11 @@ func TestTurnsV1Identity(t *testing.T) {
 	segmenter := TurnsV1{MaxWindowChars: 50000}
 	assert.Equal(t, "turns-v1", segmenter.Name())
 	params := segmenter.Params()
-	assert.Equal(t, map[string]any{"max_window_chars": 50000, "tool_use_version": 1}, params)
+	assert.Equal(t, map[string]any{
+		"max_window_chars": 50000,
+		"pack_across_gaps": true,
+		"tool_use_version": 1,
+	}, params)
 	assert.Equal(t, params, segmenter.Params())
 }
 
@@ -103,36 +107,74 @@ func TestTurnsV1EmptySession(t *testing.T) {
 	}
 }
 
-// TestTurnsV1SplitsActionRunsAtOrdinalGaps pins that a run of assistant
-// messages never packs across a missing ordinal. Ingest filtering can drop
-// rows after ordinals are assigned (e.g. tool-result-only user messages), and
-// evidence provenance requires gap-free transcript ranges — a unit spanning
-// the hole would fail verification on every commit attempt.
-func TestTurnsV1SplitsActionRunsAtOrdinalGaps(t *testing.T) {
-	units := TurnsV1{MaxWindowChars: 50000}.Units([]Message{
-		{Ordinal: 0, Role: "user", Content: "fix the bug"},
-		{Ordinal: 1, Role: "assistant", Content: "first step"},
-		{Ordinal: 3, Role: "assistant", Content: "second step"},
-	})
-	if len(units) != 3 {
-		require.FailNowf(t, "test failed", "unit count = %d, want 3 (intent + one action unit per "+
-			"side of the gap)", len(units))
-	}
-	first, second := units[1], units[2]
-	if first.Role != RoleAction || first.OrdinalStart != 1 || first.OrdinalEnd != 1 {
-		assert.Failf(t, "test failed", "unit 1 = %s (%d,%d), want action (1,1)",
-			first.Role, first.OrdinalStart, first.OrdinalEnd)
-	}
-	if second.Role != RoleAction || second.OrdinalStart != 3 || second.OrdinalEnd != 3 {
-		assert.Failf(t, "test failed", "unit 2 = %s (%d,%d), want action (3,3)",
-			second.Role, second.OrdinalStart, second.OrdinalEnd)
+// TestTurnsV1PacksActionRunsAcrossOrdinalGaps pins that missing ordinals left
+// by ingest filtering (e.g. stripped tool-result-only user messages) never
+// split a run, while MaxWindowChars and user turns still do.
+func TestTurnsV1PacksActionRunsAcrossOrdinalGaps(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		budget   int
+		messages []Message
+		want     []Unit
+	}{
+		{
+			name:   "gaps alone do not split",
+			budget: 50000,
+			messages: []Message{
+				{Ordinal: 0, Role: "user", Content: "fix the bug"},
+				{Ordinal: 1, Role: "assistant", Content: "first step", ToolUse: true},
+				{Ordinal: 3, Role: "assistant", Content: "second step", ToolUse: true},
+				{Ordinal: 5, Role: "assistant", Content: "all done"},
+			},
+			want: []Unit{
+				{Role: RoleIntent, Text: "USER MESSAGE (ordinal 0):\nfix the bug", OrdinalStart: 0, OrdinalEnd: 0},
+				{
+					Role:         RoleAction,
+					Text:         "[1] ASSISTANT:\nfirst step\n\n[3] ASSISTANT:\nsecond step\n\n[5] ASSISTANT:\nall done",
+					OrdinalStart: 1, OrdinalEnd: 5, ToolUse: true,
+				},
+			},
+		},
+		{
+			name:   "window budget splits a gapped run",
+			budget: 60,
+			messages: []Message{
+				{Ordinal: 1, Role: "assistant", Content: "first step", ToolUse: true},
+				{Ordinal: 3, Role: "assistant", Content: "second step"},
+				{Ordinal: 5, Role: "assistant", Content: "all done"},
+			},
+			want: []Unit{
+				{
+					Role:         RoleAction,
+					Text:         "[1] ASSISTANT:\nfirst step\n\n[3] ASSISTANT:\nsecond step",
+					OrdinalStart: 1, OrdinalEnd: 3, ToolUse: true,
+				},
+				{Role: RoleAction, Text: "[5] ASSISTANT:\nall done", OrdinalStart: 5, OrdinalEnd: 5},
+			},
+		},
+		{
+			name:   "user turn splits a gapped run",
+			budget: 50000,
+			messages: []Message{
+				{Ordinal: 1, Role: "assistant", Content: "first step", ToolUse: true},
+				{Ordinal: 3, Role: "user", Content: "now the docs"},
+				{Ordinal: 5, Role: "assistant", Content: "all done"},
+			},
+			want: []Unit{
+				{Role: RoleAction, Text: "[1] ASSISTANT:\nfirst step", OrdinalStart: 1, OrdinalEnd: 1, ToolUse: true},
+				{Role: RoleIntent, Text: "USER MESSAGE (ordinal 3):\nnow the docs", OrdinalStart: 3, OrdinalEnd: 3},
+				{Role: RoleAction, Text: "[5] ASSISTANT:\nall done", OrdinalStart: 5, OrdinalEnd: 5},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, TurnsV1{MaxWindowChars: tc.budget}.Units(tc.messages))
+		})
 	}
 }
 
-// TestTurnsV1PacksRunsAcrossSkippedRows pins the complement: system and
-// empty rows are skipped from unit text but still occupy their ordinals in
-// the stored transcript, so a run packed across them stays verifiable and
-// must not be split.
+// TestTurnsV1PacksRunsAcrossSkippedRows pins that stored system and empty
+// rows contribute no unit text and do not split the run around them.
 func TestTurnsV1PacksRunsAcrossSkippedRows(t *testing.T) {
 	units := TurnsV1{MaxWindowChars: 50000}.Units([]Message{
 		{Ordinal: 0, Role: "assistant", Content: "a"},
@@ -141,8 +183,8 @@ func TestTurnsV1PacksRunsAcrossSkippedRows(t *testing.T) {
 		{Ordinal: 3, Role: "assistant", Content: "b"},
 	})
 	if len(units) != 1 {
-		require.FailNowf(t, "test failed", "unit count = %d, want 1 (skipped rows keep the run "+
-			"contiguous)", len(units))
+		require.FailNowf(t, "test failed", "unit count = %d, want 1 (skipped rows must not "+
+			"split the run)", len(units))
 	}
 	if units[0].OrdinalStart != 0 || units[0].OrdinalEnd != 3 {
 		assert.Failf(t, "test failed", "unit range = (%d,%d), want (0,3)",
@@ -204,18 +246,27 @@ func TestTurnsV1ToolUse(t *testing.T) {
 			name: "tool-only row across an ordinal gap",
 			messages: []Message{
 				{Ordinal: 0, Role: "assistant", Content: "", ToolUse: true},
-				{Ordinal: 2, Role: "assistant", Content: "I suggest more tests"},
+				{Ordinal: 2, Role: "assistant", Content: "I ran the tests"},
 			},
-			want: []bool{false},
+			want: []bool{true},
 		},
 		{
 			name: "tool-only row ending a run before a gap",
 			messages: []Message{
 				{Ordinal: 0, Role: "assistant", Content: "checking"},
 				{Ordinal: 1, Role: "assistant", Content: "", ToolUse: true},
-				{Ordinal: 3, Role: "assistant", Content: "I suggest more tests"},
+				{Ordinal: 3, Role: "assistant", Content: "all tests passed"},
 			},
-			want: []bool{true, false},
+			want: []bool{true},
+		},
+		{
+			name: "assistant tool call followed by gap then prose reply",
+			messages: []Message{
+				{Ordinal: 0, Role: "user", Content: "run tests"},
+				{Ordinal: 1, Role: "assistant", Content: "[Bash: go test]", ToolUse: true},
+				{Ordinal: 3, Role: "assistant", Content: "Tests passed."},
+			},
+			want: []bool{false, true},
 		},
 		{
 			name: "tool-role row marks the preceding block",

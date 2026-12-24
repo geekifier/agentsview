@@ -2,6 +2,7 @@ package db
 
 import (
 	"bytes"
+	"context"
 	"log"
 	"strconv"
 	"strings"
@@ -46,7 +47,7 @@ func TestRecallEvidenceWindowBuildsCanonicalHostAuthorization(t *testing.T) {
 	assert.Equal(t, "tool-a", window.Messages[1].ToolCalls[1].ToolUseID)
 }
 
-func TestRecallEvidenceWindowRejectsIncompleteAndReversedRanges(t *testing.T) {
+func TestRecallEvidenceWindowRejectsMissingEndpointsAndReversedRanges(t *testing.T) {
 	t.Parallel()
 	d := testDB(t)
 	insertSession(t, d, "gapped", "agentsview")
@@ -55,9 +56,13 @@ func TestRecallEvidenceWindowRejectsIncompleteAndReversedRanges(t *testing.T) {
 		recallEvidenceMessage("gapped", 5, "assistant", "third", "uuid-5"),
 	)
 
-	_, err := d.BuildRecallEvidenceWindow(t.Context(), "gapped", 3, 5)
+	_, err := d.BuildRecallEvidenceWindow(t.Context(), "gapped", 2, 5)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "missing ordinal 4")
+	assert.Contains(t, err.Error(), "missing ordinal 2")
+
+	_, err = d.BuildRecallEvidenceWindow(t.Context(), "gapped", 3, 6)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "missing ordinal 6")
 
 	_, err = d.BuildRecallEvidenceWindow(t.Context(), "gapped", 5, 3)
 	require.Error(t, err)
@@ -66,6 +71,131 @@ func TestRecallEvidenceWindowRejectsIncompleteAndReversedRanges(t *testing.T) {
 	_, err = d.BuildRecallEvidenceWindow(t.Context(), "missing", 0, 0)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "missing ordinal 0")
+}
+
+func TestRecallEvidenceWindowAllowsSparseInteriorOrdinals(t *testing.T) {
+	t.Parallel()
+	d := testDB(t)
+	insertSession(t, d, "sparse", "agentsview")
+	mid := recallEvidenceMessage("sparse", 5, "assistant", "[Bash: test]", "uuid-5")
+	mid.HasToolUse = true
+	mid.ToolCalls = []ToolCall{{
+		ToolName:  "Bash",
+		Category:  "Bash",
+		ToolUseID: "tool-sparse",
+		InputJSON: `{"cmd":"go test"}`,
+	}}
+	insertMessages(t, d,
+		recallEvidenceMessage("sparse", 3, "assistant", "first step", "uuid-3"),
+		mid,
+		recallEvidenceMessage("sparse", 7, "assistant", "tests passed", "uuid-7"),
+	)
+
+	window, err := d.BuildRecallEvidenceWindow(t.Context(), "sparse", 3, 7)
+	require.NoError(t, err)
+	require.Len(t, window.Messages, 3)
+	assert.Equal(t, []int{3, 5, 7}, []int{
+		window.Messages[0].Ordinal,
+		window.Messages[1].Ordinal,
+		window.Messages[2].Ordinal,
+	})
+	assert.Equal(t, []string{"tool-sparse"}, window.AllowedToolUseIDs)
+
+	metadata, err := window.BindSelection(RecallEvidenceSelection{
+		MessageStartOrdinal: 3,
+		MessageEndOrdinal:   7,
+		ToolUseIDs:          []string{"tool-sparse"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "uuid-3", metadata.MessageStartSourceUUID)
+	assert.Equal(t, "uuid-7", metadata.MessageEndSourceUUID)
+	assert.Equal(t, []string{"tool-sparse"}, metadata.ToolUseIDs)
+	assert.Len(t, metadata.ContentDigest, 64)
+
+	// Narrowing onto a missing gap ordinal as an endpoint must fail.
+	_, err = window.BindSelection(RecallEvidenceSelection{
+		MessageStartOrdinal: 4,
+		MessageEndOrdinal:   7,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "missing ordinal 4")
+
+	_, err = window.BindSelection(RecallEvidenceSelection{
+		MessageStartOrdinal: 3,
+		MessageEndOrdinal:   6,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "missing ordinal 6")
+
+	// Shifting ordinals while keeping content preserves provenance.
+	insertVerifiedRecallSelection(t, d, "m-sparse", "sparse", 3, 7, []string{"tool-sparse"})
+	shifted, err := d.GetAllMessages(t.Context(), "sparse")
+	require.NoError(t, err)
+	for i := range shifted {
+		shifted[i].ID = 0
+		shifted[i].Ordinal += 10
+	}
+	require.NoError(t, d.ReplaceSessionMessages(t.Context(), "sparse", shifted))
+	got := requireRecallEntry(t, d, "m-sparse")
+	assert.True(t, got.ProvenanceOK)
+	require.Len(t, got.Evidence, 1)
+	assert.Equal(t, 13, got.Evidence[0].MessageStartOrdinal)
+	assert.Equal(t, 17, got.Evidence[0].MessageEndOrdinal)
+	assert.Equal(t, metadata.ContentDigest, got.Evidence[0].ContentDigest)
+
+	// Dropping an interior message revokes provenance via digest mismatch.
+	withoutMid := []Message{shifted[0], shifted[2]}
+	require.NoError(t, d.ReplaceSessionMessages(t.Context(), "sparse", withoutMid))
+	got = requireRecallEntry(t, d, "m-sparse")
+	assert.False(t, got.ProvenanceOK)
+}
+
+func TestRecallEvidenceInsertOnlyReplacementReconcilesEvidence(t *testing.T) {
+	t.Parallel()
+	writers := []struct {
+		name    string
+		replace func(context.Context, *DB, []Message) error
+	}{
+		{name: "messages", replace: func(ctx context.Context, d *DB, messages []Message) error {
+			return d.ReplaceSessionMessages(ctx, "sparse-insert", messages)
+		}},
+		{name: "content", replace: func(ctx context.Context, d *DB, messages []Message) error {
+			return d.ReplaceSessionContent(ctx, "sparse-insert", messages, SessionSignalUpdate{}, nil)
+		}},
+	}
+	inserts := []struct {
+		name        string
+		ordinal     int
+		sourceUUID  string
+		wantTrusted bool
+	}{
+		{name: "interior row", ordinal: 4, sourceUUID: "uuid-4"},
+		{name: "tail row repeating an endpoint UUID", ordinal: 6, sourceUUID: "uuid-3"},
+		{name: "tail row", ordinal: 6, sourceUUID: "uuid-6", wantTrusted: true},
+	}
+	for _, writer := range writers {
+		for _, insert := range inserts {
+			t.Run(writer.name+"/"+insert.name, func(t *testing.T) {
+				t.Parallel()
+				d := testDB(t)
+				insertSession(t, d, "sparse-insert", "agentsview")
+				insertMessages(t, d,
+					recallEvidenceMessage("sparse-insert", 3, "assistant", "first", "uuid-3"),
+					recallEvidenceMessage("sparse-insert", 5, "assistant", "second", "uuid-5"),
+				)
+				insertVerifiedRecallSelection(t, d, "m-insert", "sparse-insert", 3, 5, nil)
+				messages, err := d.GetAllMessages(t.Context(), "sparse-insert")
+				require.NoError(t, err)
+				messages = append(messages, recallEvidenceMessage(
+					"sparse-insert", insert.ordinal, "assistant", "injected", insert.sourceUUID))
+
+				require.NoError(t, writer.replace(t.Context(), d, messages))
+
+				got := requireRecallEntry(t, d, "m-insert")
+				assert.Equal(t, insert.wantTrusted, got.ProvenanceOK)
+			})
+		}
+	}
 }
 
 func TestRecallEvidenceWindowBindsContainedSelection(t *testing.T) {

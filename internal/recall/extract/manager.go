@@ -741,7 +741,9 @@ func (m *Manager) extractSession(
 	// boundary independent of that history.
 	secretMatches := transcriptSecretMatches(rows, m.cfg.AllowCandidateFindings)
 	messages := make([]Message, 0, len(rows))
+	ordinals := make([]int, 0, len(rows))
 	for _, row := range rows {
+		ordinals = append(ordinals, row.Ordinal)
 		messages = append(messages, Message{
 			Ordinal:  row.Ordinal,
 			Role:     row.Role,
@@ -1006,6 +1008,7 @@ func (m *Manager) extractSession(
 			TranscriptRevision: session.TranscriptRevision,
 			LocalModifiedAt:    session.LocalModifiedAt,
 			EndedAt:            session.EndedAt,
+			MessageOrdinals:    ordinals,
 			Entries:            m.extractedEntries(session, unit, i, entries, staged),
 		})
 		switch {

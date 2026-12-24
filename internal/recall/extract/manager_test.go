@@ -2235,9 +2235,9 @@ func TestManagerChangedDoneSessionBlocksActivation(t *testing.T) {
 }
 
 // gappedSessionRows models a transcript whose ingest filtering dropped the
-// row at ordinal 2 after ordinals were assigned: the stored message rows
-// skip an ordinal without any content mismatch (the row count still matches
-// the session's message count).
+// tool-result-only user row at ordinal 2 after ordinals were assigned: the
+// stored message rows skip an ordinal without any content mismatch (the row
+// count still matches the session's message count).
 func gappedSessionRows(t *testing.T, d *db.DB, id string) {
 	t.Helper()
 	ended := time.Now().Add(-time.Hour).UTC().Format("2006-01-02T15:04:05.000Z")
@@ -2252,15 +2252,15 @@ func gappedSessionRows(t *testing.T, d *db.DB, id string) {
 		MessageCount: 3,
 	}, []db.Message{
 		{Ordinal: 0, Role: "user", Content: "fix the bug"},
-		{Ordinal: 1, Role: "assistant", Content: "first step"},
-		{Ordinal: 3, Role: "assistant", Content: "second step"},
+		{Ordinal: 1, Role: "assistant", Content: "[Bash: go test]", HasToolUse: true},
+		{Ordinal: 3, Role: "assistant", Content: "tests passed"},
 	})
 }
 
 // TestManagerExtractsAcrossTranscriptOrdinalGap pins that a transcript with
-// a filtered-out row still extracts to completion: units split at the gap,
-// every evidence range verifies, and the session reaches done instead of
-// failing the same commit on every pass.
+// a filtered-out row packs consecutive assistant turns across the gap into
+// one action unit, preserves ToolUse across the gap, verifies the sparse
+// evidence window, and reaches done.
 func TestManagerExtractsAcrossTranscriptOrdinalGap(t *testing.T) {
 	d := newTestArchive(t)
 	ctx := t.Context()
@@ -2269,24 +2269,31 @@ func TestManagerExtractsAcrossTranscriptOrdinalGap(t *testing.T) {
 	m := newManager(t, d, server.URL, nil)
 
 	result, err := m.RunPass(ctx, PassOptions{})
-	if err != nil {
-		require.FailNowf(t, "test failed", "RunPass: %v", err)
-	}
-	if result.Sessions != 1 || result.Failed != 0 {
-		require.FailNowf(t, "test failed", "result = %+v, want one completed session", result)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, 1, result.Sessions)
+	assert.Equal(t, 0, result.Failed)
+
 	progress, found, err := d.ExtractProgress(ctx, "sess-1", m.Fingerprint())
-	if err != nil || !found {
-		require.FailNowf(t, "test failed", "ExtractProgress: found=%v err=%v", found, err)
-	}
-	if progress.State != db.ExtractProgressDone {
-		require.FailNowf(t, "test failed", "progress state = %s (%s), want done: a unit spanning the "+
-			"gap can never commit", progress.State, progress.LastError)
-	}
-	if log.count() != 3 {
-		require.FailNowf(t, "test failed", "model calls = %d, want 3 (intent + one action unit per "+
-			"side of the gap)", log.count())
-	}
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, db.ExtractProgressDone, progress.State, "last_error=%s", progress.LastError)
+	assert.Equal(t, 2, progress.UnitsTotal)
+	assert.Equal(t, 2, log.count(), "want 2 model calls (intent + single packed action unit)")
+
+	// Confirm the packed action unit carried ToolUse (no unexecuted preamble)
+	// and bound sparse evidence spanning ordinals 1..3.
+	_, actionBody := log.byUserText(t, "[Bash: go test]")
+	assert.Contains(t, string(actionBody), "tests passed")
+	assert.NotContains(t, string(actionBody), unexecutedActionPreamble)
+
+	actionEntry, err := d.GetRecallEntry(ctx, EntryID(m.Fingerprint(), "sess-1", 1, 0))
+	require.NoError(t, err)
+	require.NotNil(t, actionEntry)
+	assert.True(t, actionEntry.ProvenanceOK)
+	require.Len(t, actionEntry.Evidence, 1)
+	assert.Equal(t, 1, actionEntry.Evidence[0].MessageStartOrdinal)
+	assert.Equal(t, 3, actionEntry.Evidence[0].MessageEndOrdinal)
+	assert.NotEmpty(t, actionEntry.Evidence[0].ContentDigest)
 }
 
 // TestManagerBacksOffStableEvidenceFailures pins the drift classification:
@@ -2295,6 +2302,21 @@ func TestManagerExtractsAcrossTranscriptOrdinalGap(t *testing.T) {
 // backoff instead of silently retrying — and paying for another model call —
 // on every subsequent pass.
 func TestManagerBacksOffStableEvidenceFailures(t *testing.T) {
+	for _, tt := range []struct {
+		name            string
+		vanishedOrdinal int
+	}{
+		{name: "interior row vanishes", vanishedOrdinal: 2},
+		{name: "end row vanishes", vanishedOrdinal: 3},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			testManagerBacksOffStableEvidenceFailure(t, tt.vanishedOrdinal)
+		})
+	}
+}
+
+func testManagerBacksOffStableEvidenceFailure(t *testing.T, vanishedOrdinal int) {
+	t.Helper()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.db")
 	d, err := db.Open(t.Context(), path)
@@ -2314,13 +2336,13 @@ func TestManagerBacksOffStableEvidenceFailures(t *testing.T) {
 	t.Cleanup(func() { _ = side.Close() })
 	server, log := modelServer(t, func(_ string, call int) (int, string) {
 		if call == 1 {
-			// While the manager waits on the first model call, the last
-			// row of the action unit's evidence range vanishes from the
+			// While the manager waits on the first model call, a row of
+			// the action unit's evidence range vanishes from the
 			// transcript without any session-row write: the commit's
 			// evidence window then fails deterministically while the
 			// session re-reads as unchanged.
 			if _, err := side.ExecContext(ctx, "DELETE FROM messages "+
-				"WHERE session_id = 'sess-1' AND ordinal = 2"); err != nil {
+				"WHERE session_id = 'sess-1' AND ordinal = ?", vanishedOrdinal); err != nil {
 				assert.Failf(t, "test failed", "deleting message row: %v", err)
 			}
 		}
@@ -2330,6 +2352,7 @@ func TestManagerBacksOffStableEvidenceFailures(t *testing.T) {
 		{Role: "user", Content: "fix the bug"},
 		{Role: "assistant", Content: "first step"},
 		{Role: "assistant", Content: "second step"},
+		{Role: "assistant", Content: "third step"},
 	}, nil)
 	m := newManager(t, d, server.URL, nil)
 

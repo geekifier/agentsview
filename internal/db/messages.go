@@ -2385,7 +2385,7 @@ func (db *DB) replaceSessionMessages(ctx context.Context,
 	if err := refreshMessageDiffImageTextTx(tx, sessionID, plan, useDiff); err != nil {
 		return err
 	}
-	if !useDiff || len(plan.updates) > 0 {
+	if !useDiff || plan.affectsRecallEvidence() {
 		if err := reconcileRecallEvidenceForSessionTx(
 			ctx, tx, sessionID, &pendingRecallRevocations,
 		); err != nil {
@@ -2783,7 +2783,7 @@ func (db *DB) replaceSessionContent(ctx context.Context,
 	if err := refreshMessageDiffImageTextTx(tx, sessionID, plan, useDiff); err != nil {
 		return err
 	}
-	if !useDiff || len(plan.updates) > 0 {
+	if !useDiff || plan.affectsRecallEvidence() {
 		if err := reconcileRecallEvidenceForSessionTx(
 			ctx, tx, sessionID, &pendingRecallRevocations,
 		); err != nil {

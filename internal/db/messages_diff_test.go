@@ -533,6 +533,39 @@ func TestPlanSessionMessageDiffRejectsSharedGainedSourceUUID(t *testing.T) {
 	assert.False(t, ok, "an ID used twice identifies neither row")
 }
 
+// TestMessageDiffPlanAffectsRecallEvidence pins which in-place diffs pay for
+// evidence verification. Streaming syncs append to long sessions repeatedly,
+// so a plain tail append must not re-verify every trusted window.
+func TestMessageDiffPlanAffectsRecallEvidence(t *testing.T) {
+	t.Parallel()
+	message := func(ordinal int, content, sourceUUID string) Message {
+		m := diffTestMsg("s", ordinal, "assistant", content)
+		m.SourceUUID = sourceUUID
+		return m
+	}
+	first, last := message(3, "first", "uuid-3"), message(5, "last", "")
+	for _, tt := range []struct {
+		name     string
+		incoming []Message
+		want     bool
+	}{
+		{name: "unchanged", incoming: []Message{first, last}},
+		{name: "tail append", incoming: []Message{first, last, message(6, "new", "uuid-6")}},
+		{name: "tail append without a UUID", incoming: []Message{first, last, message(6, "new", "")}},
+		{name: "tail append repeating a stored UUID", incoming: []Message{first, last, message(6, "new", "uuid-3")}, want: true},
+		{name: "interior insert", incoming: []Message{first, message(4, "new", "uuid-4"), last}, want: true},
+		{name: "insert among tail appends", incoming: []Message{first, message(4, "new", "uuid-4"), last, message(6, "new", "uuid-6")}, want: true},
+		{name: "changed row", incoming: []Message{first, message(5, "last, finished", "")}, want: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			plan, ok := planSessionMessageDiff([]Message{first, last}, tt.incoming)
+			require.True(t, ok)
+			assert.Equal(t, tt.want, plan.affectsRecallEvidence())
+		})
+	}
+}
+
 func TestPlanSessionMessageDiffRejectsOrdinalShiftingRewrite(t *testing.T) {
 	t.Parallel()
 	v1 := []Message{

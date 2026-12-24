@@ -132,8 +132,10 @@ type RecallEvidenceSelectionMetadata struct {
 	ToolUseIDs             []string `json:"tool_use_ids,omitempty"`
 }
 
-// BuildRecallEvidenceWindow loads an exact, gap-free transcript range and
-// fingerprints the representation the host may supply to an extractor.
+// BuildRecallEvidenceWindow loads the stored messages spanning an existing
+// start and end ordinal (tolerating sparse interior ordinals left by ingest
+// filtering) and fingerprints the representation the host may supply to an
+// extractor.
 func (db *DB) BuildRecallEvidenceWindow(
 	ctx context.Context,
 	sessionID string,
@@ -236,17 +238,23 @@ func buildRecallEvidenceWindow(
 			err,
 		)
 	}
-	for offset := 0; offset <= messageEndOrdinal-messageStartOrdinal; offset++ {
-		want := messageStartOrdinal + offset
-		if offset >= len(window.Messages) || window.Messages[offset].Ordinal != want {
-			return RecallEvidenceWindow{}, invalidRecallEvidencef(
-				"recall evidence window %s:%d-%d is missing ordinal %d",
-				sessionID,
-				messageStartOrdinal,
-				messageEndOrdinal,
-				want,
-			)
-		}
+	if len(window.Messages) == 0 || window.Messages[0].Ordinal != messageStartOrdinal {
+		return RecallEvidenceWindow{}, invalidRecallEvidencef(
+			"recall evidence window %s:%d-%d is missing ordinal %d",
+			sessionID,
+			messageStartOrdinal,
+			messageEndOrdinal,
+			messageStartOrdinal,
+		)
+	}
+	if window.Messages[len(window.Messages)-1].Ordinal != messageEndOrdinal {
+		return RecallEvidenceWindow{}, invalidRecallEvidencef(
+			"recall evidence window %s:%d-%d is missing ordinal %d",
+			sessionID,
+			messageStartOrdinal,
+			messageEndOrdinal,
+			messageEndOrdinal,
+		)
 	}
 
 	messageIndexes := make(map[int]int, len(window.Messages))
@@ -408,6 +416,8 @@ func (window RecallEvidenceWindow) BindSelection(
 	selectedMessages := make([]canonicalRecallEvidenceMessage, 0)
 	var startSourceUUID string
 	var endSourceUUID string
+	hasStart := false
+	hasEnd := false
 	for _, message := range window.Messages {
 		if message.Ordinal < selection.MessageStartOrdinal ||
 			message.Ordinal > selection.MessageEndOrdinal {
@@ -415,9 +425,11 @@ func (window RecallEvidenceWindow) BindSelection(
 		}
 		if message.Ordinal == selection.MessageStartOrdinal {
 			startSourceUUID = message.SourceUUID
+			hasStart = true
 		}
 		if message.Ordinal == selection.MessageEndOrdinal {
 			endSourceUUID = message.SourceUUID
+			hasEnd = true
 		}
 		canonical := canonicalRecallEvidenceMessage{
 			Role:    message.Role,
@@ -432,12 +444,19 @@ func (window RecallEvidenceWindow) BindSelection(
 		}
 		selectedMessages = append(selectedMessages, canonical)
 	}
-	wantMessageCount := selection.MessageEndOrdinal -
-		selection.MessageStartOrdinal + 1
-	if len(selectedMessages) != wantMessageCount {
+	if !hasStart {
 		return RecallEvidenceSelectionMetadata{}, invalidRecallEvidencef(
-			"evidence selection %d-%d contains a missing ordinal",
+			"evidence selection %d-%d is missing ordinal %d",
 			selection.MessageStartOrdinal,
+			selection.MessageEndOrdinal,
+			selection.MessageStartOrdinal,
+		)
+	}
+	if !hasEnd {
+		return RecallEvidenceSelectionMetadata{}, invalidRecallEvidencef(
+			"evidence selection %d-%d is missing ordinal %d",
+			selection.MessageStartOrdinal,
+			selection.MessageEndOrdinal,
 			selection.MessageEndOrdinal,
 		)
 	}

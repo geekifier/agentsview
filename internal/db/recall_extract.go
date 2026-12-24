@@ -1579,7 +1579,12 @@ type ExtractUnitCommit struct {
 	TranscriptRevision *string
 	LocalModifiedAt    *string
 	EndedAt            *string
-	Entries            []RecallEntry
+	// MessageOrdinals lists, in ascending order, every message ordinal the
+	// transcript read returned. Evidence windows accept interior gaps, so
+	// this is what tells a gap the model was shown from a row that vanished
+	// or appeared since.
+	MessageOrdinals []int
+	Entries         []RecallEntry
 }
 
 // CommitExtractedUnit atomically re-verifies the session (eligibility,
@@ -1793,6 +1798,12 @@ func bindExtractedEvidenceTx(
 					}
 					return nil, err
 				}
+				if !windowMatchesReadOrdinals(window, u.MessageOrdinals) {
+					return nil, extractDriftErrorf(
+						"evidence window %d-%d for session %s no longer "+
+							"holds the messages that were read",
+						key.start, key.end, u.SessionID)
+				}
 				metadata, err = window.BindSelection(RecallEvidenceSelection{
 					MessageStartOrdinal: key.start,
 					MessageEndOrdinal:   key.end,
@@ -1815,6 +1826,17 @@ func bindExtractedEvidenceTx(
 		entries[i] = entry
 	}
 	return entries, nil
+}
+
+// windowMatchesReadOrdinals reports whether window holds exactly the rows of
+// its range that the transcript read returned. read is in ascending order.
+func windowMatchesReadOrdinals(window RecallEvidenceWindow, read []int) bool {
+	from, _ := slices.BinarySearch(read, window.MessageStartOrdinal)
+	to, _ := slices.BinarySearch(read, window.MessageEndOrdinal+1)
+	return slices.EqualFunc(window.Messages, read[from:to],
+		func(message RecallEvidenceWindowMessage, ordinal int) bool {
+			return message.Ordinal == ordinal
+		})
 }
 
 // extractSessionIneligibleSQL matches sessions (aliased s) whose extraction
