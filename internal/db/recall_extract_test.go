@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -677,6 +678,7 @@ func TestCommitExtractedUnitBindsEvidenceAndAdvances(t *testing.T) {
 		TranscriptRevision: session.TranscriptRevision,
 		LocalModifiedAt:    session.LocalModifiedAt,
 		EndedAt:            session.EndedAt,
+		MessageOrdinals:    []int{0, 1, 2},
 		Entries:            []RecallEntry{commitUnitEntry("e-1", "sess-1", 0, 1)},
 	}
 	inserted, err := d.CommitExtractedUnit(ctx, commit)
@@ -734,7 +736,7 @@ func TestSessionAnnotationsAdvanceSyncMarkerPreservingExtractedCoverage(t *testi
 		SessionID: "sess-1", Fingerprint: "fp-a", Digest: "dg", Cursor: 0,
 		ScanVersions: []string{"rules-v1"}, MessageCount: session.MessageCount,
 		TranscriptRevision: session.TranscriptRevision, LocalModifiedAt: session.LocalModifiedAt,
-		EndedAt: session.EndedAt, Entries: []RecallEntry{entry},
+		EndedAt: session.EndedAt, MessageOrdinals: []int{0, 1, 2}, Entries: []RecallEntry{entry},
 	})
 	require.NoError(t, err)
 	for _, annotation := range []string{"label", "parent set", "parent clear"} {
@@ -789,6 +791,7 @@ func TestCommitExtractedUnitRefusesDriftAndIneligibility(t *testing.T) {
 		TranscriptRevision: session.TranscriptRevision,
 		LocalModifiedAt:    session.LocalModifiedAt,
 		EndedAt:            session.EndedAt,
+		MessageOrdinals:    []int{0, 1, 2},
 		Entries:            []RecallEntry{commitUnitEntry("e-1", "sess-1", 0, 1)},
 	}
 
@@ -859,6 +862,7 @@ func TestCommitExtractedUnitRefusesDriftAndIneligibility(t *testing.T) {
 		MessageCount:       session2.MessageCount,
 		TranscriptRevision: trashed.TranscriptRevision,
 		LocalModifiedAt:    trashed.LocalModifiedAt,
+		MessageOrdinals:    []int{0, 1, 2},
 		Entries:            []RecallEntry{commitUnitEntry("e-3", "sess-2", 0, 1)},
 	}
 	_, err = d.CommitExtractedUnit(ctx, commit2)
@@ -3299,6 +3303,7 @@ func TestCommitExtractedUnitRefusesEndedAtDrift(t *testing.T) {
 		TranscriptRevision: session.TranscriptRevision,
 		LocalModifiedAt:    session.LocalModifiedAt,
 		EndedAt:            session.EndedAt,
+		MessageOrdinals:    []int{0, 1, 2},
 		Entries:            []RecallEntry{commitUnitEntry("e-1", "sess-1", 0, 1)},
 	}
 
@@ -3320,6 +3325,69 @@ func TestCommitExtractedUnitRefusesEndedAtDrift(t *testing.T) {
 	require.NoError(t, err)
 	_, err = d.CommitExtractedUnit(ctx, commit)
 	require.ErrorIs(t, err, ErrExtractSessionDrifted)
+}
+
+// TestCommitExtractedUnitRefusesChangedInteriorRows pins that a row vanishing
+// from, or appearing in, a cited range after the transcript read refuses the
+// commit even though both endpoints and the session row are unchanged.
+func TestCommitExtractedUnitRefusesChangedInteriorRows(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name     string
+		stored   []int
+		read     []int
+		accepted bool
+	}{
+		{name: "row vanished", stored: []int{0, 2}, read: []int{0, 1, 2}},
+		{name: "row appeared", stored: []int{0, 1, 2}, read: []int{0, 2}},
+		{name: "gap was already there", stored: []int{0, 2, 3}, read: []int{0, 2, 3}, accepted: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			d := testDB(t)
+			ctx := t.Context()
+			seedExtractCandidate(t, d, "sess-1", 2*time.Hour, nil)
+			for _, ordinal := range tt.stored {
+				insertMessages(t, d, recallEvidenceMessage(
+					"sess-1", ordinal, "assistant", "work", fmt.Sprintf("uuid-%d", ordinal)))
+			}
+			require.NoError(t, d.ReplaceSessionSecretFindings(ctx, "sess-1", nil, 0, "rules-v1"))
+			session, err := d.GetSessionFull(ctx, "sess-1")
+			require.NoError(t, err)
+			require.NotNil(t, session)
+			_, err = d.EnsureExtractGeneration(ctx, ExtractGeneration{
+				Fingerprint: "fp-a", Model: "m", Segmenter: "turns-v1",
+			})
+			require.NoError(t, err)
+			_, err = d.UpsertExtractProgress(ctx, ExtractProgressUpsert{
+				SessionID: "sess-1", Fingerprint: "fp-a",
+				ContentDigest: "dg", UnitsTotal: 1, StampedAt: time.Now(),
+			})
+			require.NoError(t, err)
+
+			_, err = d.CommitExtractedUnit(ctx, ExtractUnitCommit{
+				SessionID: "sess-1", Fingerprint: "fp-a", Digest: "dg", Cursor: 0,
+				ScanVersions:       []string{"rules-v1"},
+				MessageCount:       session.MessageCount,
+				TranscriptRevision: session.TranscriptRevision,
+				LocalModifiedAt:    session.LocalModifiedAt,
+				EndedAt:            session.EndedAt,
+				MessageOrdinals:    tt.read,
+				Entries:            []RecallEntry{commitUnitEntry("e-1", "sess-1", 0, 2)},
+			})
+
+			entry, getErr := d.GetRecallEntry(ctx, "e-1")
+			require.NoError(t, getErr)
+			if tt.accepted {
+				require.NoError(t, err)
+				require.NotNil(t, entry)
+				assert.True(t, entry.ProvenanceOK)
+				return
+			}
+			require.ErrorIs(t, err, ErrExtractSessionDrifted)
+			assert.Nil(t, entry, "a refused commit must not persist its entries")
+		})
+	}
 }
 
 // TestCommitExtractedUnitRefusesCursorMismatch pins the cursor guard to the
@@ -3349,6 +3417,7 @@ func TestCommitExtractedUnitRefusesCursorMismatch(t *testing.T) {
 		TranscriptRevision: session.TranscriptRevision,
 		LocalModifiedAt:    session.LocalModifiedAt,
 		EndedAt:            session.EndedAt,
+		MessageOrdinals:    []int{0, 1, 2},
 		Entries:            []RecallEntry{commitUnitEntry("e-1", "sess-1", 2, 2)},
 	}
 	_, err = d.CommitExtractedUnit(ctx, commit)
@@ -3556,6 +3625,7 @@ func TestRefreshExtractedSessionCoverageRestoresProvenance(t *testing.T) {
 		TranscriptRevision: session.TranscriptRevision,
 		LocalModifiedAt:    session.LocalModifiedAt,
 		EndedAt:            session.EndedAt,
+		MessageOrdinals:    []int{0, 1, 2},
 		Entries:            []RecallEntry{commitUnitEntry("e-1", "sess-1", 0, 1)},
 	})
 	require.NoError(t, err)

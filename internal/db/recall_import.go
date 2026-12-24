@@ -642,13 +642,25 @@ func requireRecallEvidenceRangeWithQueryer(
 	queryer sessionExportQuerier,
 	evidence RecallEvidence,
 ) error {
-	want := evidence.MessageEndOrdinal - evidence.MessageStartOrdinal + 1
+	if evidence.MessageStartOrdinal < 0 ||
+		evidence.MessageEndOrdinal < evidence.MessageStartOrdinal {
+		return fmt.Errorf(
+			"source evidence %s:%d-%d not found",
+			evidence.SessionID,
+			evidence.MessageStartOrdinal,
+			evidence.MessageEndOrdinal,
+		)
+	}
+	want := 2
+	if evidence.MessageStartOrdinal == evidence.MessageEndOrdinal {
+		want = 1
+	}
 	var got int
 	err := queryer.QueryRowContext(ctx, `
 		SELECT COUNT(*)
 		FROM messages
 		WHERE session_id = ?
-		  AND ordinal BETWEEN ? AND ?`,
+		  AND ordinal IN (?, ?)`,
 		evidence.SessionID,
 		evidence.MessageStartOrdinal,
 		evidence.MessageEndOrdinal,

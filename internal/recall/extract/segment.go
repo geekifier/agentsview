@@ -90,7 +90,11 @@ func (TurnsV1) Name() string { return "turns-v1" }
 
 // Params implements Segmenter.
 func (s TurnsV1) Params() map[string]any {
-	return map[string]any{"max_window_chars": s.MaxWindowChars, "tool_use_version": 1}
+	return map[string]any{
+		"max_window_chars": s.MaxWindowChars,
+		"pack_across_gaps": true,
+		"tool_use_version": 1,
+	}
 }
 
 // PromptRoles implements Segmenter.
@@ -116,9 +120,7 @@ func VisibleContents(messages []Message) []string {
 
 // visibleContent reports whether message contributes model-visible unit
 // content and returns its trimmed text. Units and VisibleContents share it so
-// the segmenter and the outbound scan cannot disagree about what is sent. It
-// does not decide run contiguity: a skipped row still occupies its ordinal,
-// which Units tracks separately.
+// the segmenter and the outbound scan cannot disagree about what is sent.
 func visibleContent(message Message) (string, bool) {
 	if message.IsSystem {
 		return "", false
@@ -136,23 +138,14 @@ func visibleContent(message Message) (string, bool) {
 func (s TurnsV1) Units(messages []Message) []Unit {
 	var units []Unit
 	var run []ordinalBlock
-	prevOrdinal := -1
 	pendingToolUse := false
+	// Ingest filtering (PairAndFilterContext) drops empty tool_result-only
+	// user messages without renumbering ordinals, so consecutive assistant
+	// turns commonly have ordinal gaps between them. Evidence windows verify
+	// endpoints and content digests across sparse interior ordinals, so runs
+	// pack across those gaps rather than splitting every tool call into its
+	// own isolated unit.
 	for _, message := range messages {
-		// Ingest filtering can drop rows after ordinals are assigned, so
-		// the stored transcript may skip ordinals. Evidence provenance
-		// requires gap-free ranges, so no unit may span a missing row:
-		// flush the current run at every discontinuity. Skipped system and
-		// empty rows below still occupy their ordinals, so they keep a run
-		// contiguous. This split stays within the versioning contract
-		// above: it only changes units that spanned a missing ordinal,
-		// which the evidence window always refused to commit.
-		if prevOrdinal >= 0 && message.Ordinal != prevOrdinal+1 {
-			units = packRun(run, s.MaxWindowChars, units)
-			run = nil
-			pendingToolUse = false
-		}
-		prevOrdinal = message.Ordinal
 		content, ok := visibleContent(message)
 		if !ok {
 			// A row with no visible text can still carry execution evidence.

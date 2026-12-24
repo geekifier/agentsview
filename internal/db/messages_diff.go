@@ -229,6 +229,18 @@ type messageDiffPlan struct {
 	inserts            []Message
 	unsafePinUpdateIDs []int64
 	bodyChanged        bool
+	// insertsReachStored reports an insert that lands before the last stored
+	// ordinal or repeats a stored source UUID. Any other insert is a tail
+	// append, which no stored evidence range can contain or resolve to.
+	insertsReachStored bool
+}
+
+// affectsRecallEvidence reports whether applying the plan can change what a
+// trusted evidence range covers or which rows its endpoints resolve to.
+// Verifying evidence rebuilds every trusted window under the write lock, so
+// tail appends skip it.
+func (p messageDiffPlan) affectsRecallEvidence() bool {
+	return len(p.updates) > 0 || p.insertsReachStored
 }
 
 // firstWrittenOrdinal returns the lowest ordinal the plan updates or
@@ -448,11 +460,13 @@ func planSessionMessageDiff(
 		return messageDiffPlan{}, false
 	}
 	byOrdinal := make(map[int]Message, len(stored))
+	lastStored := stored[0].Ordinal
 	for _, m := range stored {
 		if _, dup := byOrdinal[m.Ordinal]; dup {
 			return messageDiffPlan{}, false
 		}
 		byOrdinal[m.Ordinal] = m
+		lastStored = max(lastStored, m.Ordinal)
 	}
 	storedUUIDCounts := messageSourceUUIDCounts(stored)
 	incomingUUIDCounts := messageSourceUUIDCounts(incoming)
@@ -469,6 +483,9 @@ func planSessionMessageDiff(
 		switch {
 		case !exists:
 			plan.inserts = append(plan.inserts, m)
+			if m.Ordinal < lastStored || storedUUIDCounts[m.SourceUUID] > 0 {
+				plan.insertsReachStored = true
+			}
 		default:
 			rowChanged := !messageColumnsEqual(old, m)
 			toolsChanged := !messageToolsEqual(old, m)
