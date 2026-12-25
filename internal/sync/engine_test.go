@@ -12525,6 +12525,52 @@ func TestProviderChangedPathForceParseGeminiMetadata(t *testing.T) {
 	}
 }
 
+func TestProviderChangedPathForceParseAntigravityCLIMetadata(t *testing.T) {
+	t.Parallel()
+	sessionPath := filepath.Join("root", "conversations", "11111111-2222-3333-4444-555555555551.db")
+	tests := []struct {
+		name      string
+		eventPath string
+		eventKind string
+		want      bool
+	}{
+		{
+			name:      "history.jsonl write fan-out is not forced",
+			eventPath: filepath.Join("root", "history.jsonl"),
+			eventKind: "write",
+			want:      false,
+		},
+		{
+			name:      "last_conversations.json write fan-out is not forced",
+			eventPath: filepath.Join("root", "cache", "last_conversations.json"),
+			eventKind: "write",
+			want:      false,
+		},
+		{
+			name:      "history.jsonl remove keeps the force",
+			eventPath: filepath.Join("root", "history.jsonl"),
+			eventKind: "remove",
+			want:      true,
+		},
+		{
+			name:      "session companion event stays forced",
+			eventPath: filepath.Join("root", "brain", "11111111-2222-3333-4444-555555555551", "task.md"),
+			eventKind: "write",
+			want:      true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := providerChangedPathForceParse(
+				parser.AgentAntigravityCLI, sessionPath, tt.eventPath, tt.eventKind,
+				parser.ProviderMigrationProviderAuthoritative,
+			)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
 func TestProviderChangedPathForceParseHermesStateEvent(t *testing.T) {
 	t.Parallel()
 	home := filepath.Join("root", "profile#one")
@@ -12643,25 +12689,28 @@ func TestProviderStoredFreshnessDecision(t *testing.T) {
 	for _, tc := range []struct {
 		name                         string
 		agent                        parser.AgentType
+		storedMtime                  int64
 		mtime                        int64
 		required, changedHash, stale bool
 		project                      string
 		want                         bool
 		wantReads                    int32
 	}{
-		{name: "optional hash with matching stats", agent: parser.AgentVibe, mtime: 100, want: true},
-		{name: "stat mismatch rejects before hash", agent: parser.AgentOpenCode, mtime: 200, required: true},
-		{name: "required matching hash", agent: parser.AgentOpenCode, mtime: 100, required: true, want: true, wantReads: 1},
-		{name: "required changed hash", agent: parser.AgentOpenCode, mtime: 100, required: true, changedHash: true, wantReads: 1},
-		{name: "hash overrides shared stat", agent: parser.AgentHermes, mtime: 200, want: true, wantReads: 1},
-		{name: "stale data version", agent: parser.AgentVibe, mtime: 100, stale: true},
-		{name: "project needs reparse", agent: parser.AgentVibe, mtime: 100, project: "_home_user_app"},
+		{name: "optional hash with matching stats", agent: parser.AgentVibe, storedMtime: 100, mtime: 100, want: true},
+		{name: "stat mismatch rejects before hash", agent: parser.AgentOpenCode, storedMtime: 100, mtime: 200, required: true},
+		{name: "required matching hash", agent: parser.AgentOpenCode, storedMtime: 100, mtime: 100, required: true, want: true, wantReads: 1},
+		{name: "required changed hash", agent: parser.AgentOpenCode, storedMtime: 100, mtime: 100, required: true, changedHash: true, wantReads: 1},
+		{name: "hash overrides shared stat", agent: parser.AgentHermes, storedMtime: 100, mtime: 200, want: true, wantReads: 1},
+		{name: "antigravity-cli hash overrides shared stat", agent: parser.AgentAntigravityCLI, storedMtime: 100, mtime: 200, required: true, want: true, wantReads: 1},
+		{name: "zeroed stored mtime defeats hash override", agent: parser.AgentAntigravityCLI, storedMtime: 0, mtime: 200, required: true, want: false},
+		{name: "stale data version", agent: parser.AgentVibe, storedMtime: 100, mtime: 100, stale: true},
+		{name: "project needs reparse", agent: parser.AgentVibe, storedMtime: 100, mtime: 100, project: "_home_user_app"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			archive := openTestDB(t)
 			const path = "/data/source"
-			stored := db.VirtualContainerMemberFreshness{Agent: string(tc.agent), Project: "app", MTimeNS: 100, Hash: "digest", DataVersion: db.CurrentDataVersion()}
+			stored := db.VirtualContainerMemberFreshness{Agent: string(tc.agent), Project: "app", MTimeNS: tc.storedMtime, Hash: "digest", DataVersion: db.CurrentDataVersion()}
 			if tc.project != "" {
 				stored.Project = tc.project
 			}
