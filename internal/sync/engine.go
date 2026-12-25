@@ -2638,6 +2638,17 @@ func providerChangedPathForceParse(
 			parser.IsGeminiProjectMetadataFile(eventPath) {
 			return false
 		}
+		// Antigravity CLI shares history.jsonl and
+		// cache/last_conversations.json across every session under the
+		// root. Each session's hash covers the history rows its parse can
+		// read and its workspace, so let the hash pick the sessions to re-parse;
+		// a forced parse would rewrite them all on every prompt. Remove
+		// events keep the force so deletion still re-emits.
+		if eventKind != "remove" &&
+			agent == parser.AgentAntigravityCLI &&
+			parser.IsAntigravityCLISharedMetadataFile(eventPath) {
+			return false
+		}
 		// A Hermes/Augure Desktop state.db event's orphan-transcript
 		// fallback surfaces every transcript whose session currently has
 		// no row, including one that was never a member and so is
@@ -11106,12 +11117,17 @@ func (e *Engine) providerFingerprintHashMatchesDB(ctx context.Context,
 // invalidates every member's stat identity; the per-member hash covers the
 // member's full parse input (session row, messages, selected transcript), so
 // a matching stored hash bounds re-parse and rewrite work to the changed
-// members instead of the whole archive. Providers whose fingerprint stat is
-// per-source stay stat-gated: a stat mismatch there means real change.
+// members instead of the whole archive. Antigravity CLI has the same shape: the
+// shared history.jsonl and cache/last_conversations.json count toward every
+// session's size and mtime, while the hash covers only the session's own files,
+// workspace, summary, and the history rows its parse can read. Providers whose
+// fingerprint stat is per-source stay stat-gated: a stat mismatch there means
+// real change.
 func providerFingerprintHashEstablishesFreshness(agent parser.AgentType) bool {
 	return agent == parser.AgentHermes ||
 		agent == parser.AgentAugureDesktop ||
-		agent == parser.AgentFreebuffDesktop
+		agent == parser.AgentFreebuffDesktop ||
+		agent == parser.AgentAntigravityCLI
 }
 
 // shouldSkipByPath checks file size and mtime against what is

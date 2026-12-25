@@ -1547,15 +1547,17 @@ func antigravityCompositeHashWithExtra(
 }
 
 func antigravityCLICompositeHash(ctx context.Context, path, id, workspace string, rewritePath func(string) string) (string, error) {
+	root := filepath.Dir(filepath.Dir(path))
+	rawID := strings.TrimPrefix(id, antigravityImplicitTag)
+	summaries := loadAntigravitySummaries(ctx, root)
+	hasWorkspace := workspace != "" || summaries.byID[rawID].workspace != ""
 	hash, err := antigravityCompositeHashWithExtra(
 		path,
 		antigravityCLIProviderCompanionPaths(path),
 		rewritePath,
 		func(h interface{ Write([]byte) (int, error) }) error {
 			if err := addAntigravityCLIHistoryFingerprintPart(
-				h,
-				filepath.Join(filepath.Dir(filepath.Dir(path)), "history.jsonl"),
-				strings.TrimPrefix(id, antigravityImplicitTag),
+				h, filepath.Join(root, "history.jsonl"), rawID, hasWorkspace,
 			); err != nil {
 				return err
 			}
@@ -1575,8 +1577,7 @@ func antigravityCLICompositeHash(ctx context.Context, path, id, workspace string
 	if err != nil {
 		return "", err
 	}
-	summaries := loadAntigravitySummaries(ctx, filepath.Dir(filepath.Dir(path)))
-	return antigravityHashWithSummary(hash, summaries.fingerprintDigest(strings.TrimPrefix(id, antigravityImplicitTag))), nil
+	return antigravityHashWithSummary(hash, summaries.fingerprintDigest(rawID)), nil
 }
 
 func antigravityCLIProviderCompanionPaths(path string) []string {
@@ -1592,10 +1593,14 @@ func antigravityCLIProviderCompanionPaths(path string) []string {
 	return filtered
 }
 
+// addAntigravityCLIHistoryFingerprintPart hashes the history rows that parsing
+// the session can read: its own rows, plus the rows without a conversationId
+// that antigravityCLIUntaggedRowAffectsParse selects.
 func addAntigravityCLIHistoryFingerprintPart(
 	h interface{ Write([]byte) (int, error) },
 	historyPath string,
 	id string,
+	hasWorkspace bool,
 ) error {
 	f, err := os.Open(historyPath)
 	if err != nil {
@@ -1619,8 +1624,9 @@ func addAntigravityCLIHistoryFingerprintPart(
 		}
 		label := "history"
 		if cid == "" {
-			// Untagged rows are used by the project fallback matcher, whose
-			// source cannot be known from the row alone.
+			if !antigravityCLIUntaggedRowAffectsParse(line, hasWorkspace) {
+				continue
+			}
 			label = "history-untagged"
 		}
 		if _, err := fmt.Fprintf(h, "%s\x00%d\x00", label, len(line)); err != nil {
@@ -1637,6 +1643,22 @@ func addAntigravityCLIHistoryFingerprintPart(
 		return fmt.Errorf("scan %s: %w", historyPath, err)
 	}
 	return nil
+}
+
+// antigravityCLIUntaggedRowAffectsParse reports whether parsing a session can
+// read a history row that has no conversationId. Such rows have two readers.
+// collectAntigravityHistoryMessages takes no-tool-call nudges for any session.
+// inferAntigravityProjectFromHistoryFallback matches prompts by text and time,
+// and runs only when no other source names the session's workspace.
+func antigravityCLIUntaggedRowAffectsParse(line []byte, hasWorkspace bool) bool {
+	display := gjson.GetBytes(line, "display").Str
+	if display == "" || gjson.GetBytes(line, "timestamp").Int() == 0 {
+		return false
+	}
+	if normalizedAntigravityPrompt(display) == antigravityCLINoToolCallNudge {
+		return true
+	}
+	return !hasWorkspace && gjson.GetBytes(line, "workspace").Str != ""
 }
 
 func addAntigravityFingerprintPart(

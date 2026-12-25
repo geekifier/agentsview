@@ -877,6 +877,50 @@ func TestAntigravityCLIProviderRejectsInvalidStoredPaths(t *testing.T) {
 	assert.False(t, ok, "fresh lookup must reject a stored path for a different session")
 }
 
+// A row without a conversationId changes a session's fingerprint only when
+// parsing that session can read the row.
+func TestAntigravityCLIProviderFingerprintUntaggedHistoryRows(t *testing.T) {
+	t.Parallel()
+	const (
+		id        = "55555555-6666-7777-8888-999999999999"
+		promptRow = `{"display":"Inspect alpha","timestamp":1779000000000,"workspace":"/tmp/alpha"}`
+		nudgeRow  = `{"display":"You did not call any tools. You should continue calling tools until you've completed your task. If you have completed your task call the finish tool.","timestamp":1779000000000,"workspace":"/tmp/alpha"}`
+	)
+	tests := []struct {
+		name        string
+		inSummary   bool
+		row         string
+		wantChanged bool
+	}{
+		{"prompt, workspace known only from the summary store", true, promptRow, false},
+		{"prompt, workspace unknown", false, promptRow, true},
+		{"nudge, workspace known", true, nudgeRow, true},
+		{"nudge, workspace unknown", false, nudgeRow, true},
+		{"row without a workspace", false, `{"display":"Inspect alpha","timestamp":1779000000000}`, false},
+		{"row without a timestamp", false, `{"display":"Inspect alpha","workspace":"/tmp/alpha"}`, false},
+		{"row without text", false, `{"timestamp":1779000000000,"workspace":"/tmp/alpha"}`, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			mustMkdir(t, filepath.Join(root, "conversations"))
+			path := filepath.Join(root, "conversations", id+".db")
+			createAntigravityTestDB(t, path)
+			if tt.inSummary {
+				writeAntigravitySummaryRow(t, root, id, "/tmp/known")
+			}
+
+			before, err := antigravityCLICompositeHash(t.Context(), path, id, "", nil)
+			require.NoError(t, err)
+			mustWrite(t, filepath.Join(root, "history.jsonl"), []byte(tt.row+"\n"))
+			after, err := antigravityCLICompositeHash(t.Context(), path, id, "", nil)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantChanged, before != after)
+		})
+	}
+}
+
 func TestAntigravityCLIProviderFingerprintTracksSideInputs(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
@@ -919,7 +963,8 @@ func TestAntigravityCLIProviderFingerprintTracksSideInputs(t *testing.T) {
 			`"workspace":"/tmp/fallback"}`))
 	afterUntaggedHistory, err := provider.Fingerprint(t.Context(), source)
 	require.NoError(t, err)
-	assert.NotEqual(t, afterUnrelatedHistory.Hash, afterUntaggedHistory.Hash)
+	assert.Equal(t, afterUnrelatedHistory.Hash, afterUntaggedHistory.Hash,
+		"a session with a known workspace never reads another prompt's untagged row")
 
 	mustWrite(t, filepath.Join(root, "brain", id, "task.md"), []byte("# Changed"))
 	afterBrain, err := provider.Fingerprint(t.Context(), source)

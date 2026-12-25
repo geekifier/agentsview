@@ -541,7 +541,12 @@ func TestSyncEngineAntigravityCLI_DBFallbackRetries(t *testing.T) {
 		"DB fallback after dropping all raw steps should stay stale so unchanged syncs retry")
 
 	require.NoError(t, env.db.SetSessionDataVersion(t.Context(), filteredSessionID, db.CurrentDataVersion()))
-	require.NoError(t, env.db.ResetAllMtimes(t.Context()), "force fallback rewrite")
+	conn := openAntigravityCLITestDB(t, filteredDBPath)
+	_, err = conn.ExecContext(t.Context(),
+		`INSERT INTO steps (idx, step_type, step_payload) VALUES (1, 23, ?)`,
+		[]byte{0x08, 23})
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
 	wantPreserved := sync.SyncStats{TotalSessions: 2, Failed: 2}
 	runSyncAndAssert(t, env.engine, wantPreserved)
 	assert.Less(t, env.db.GetSessionDataVersion(t.Context(), filteredSessionID), db.CurrentDataVersion(),
@@ -1374,6 +1379,102 @@ func TestAntigravityCLIRecentEdits(t *testing.T) {
 				paths = append(paths, file.FilePath)
 			}
 			assert.ElementsMatch(t, []string{"/demo/review/first.ini", "`settings.ini`", "/demo/review/third.ini", "/demo/review/fourth.ini", `"literal.ini"`}, paths)
+		})
+	}
+}
+
+// A prompt appended to the shared history.jsonl must update the session it is
+// tagged with and leave every other Antigravity CLI session unwritten. The CLI
+// also writes rows without a conversationId; those must reach only a session
+// whose workspace nothing else names.
+func TestSyncEngineAntigravityCLI_PromptUpdatesOnlyAffectedSessions(t *testing.T) {
+	t.Parallel()
+	const (
+		activeID    = "11111111-aaaa-4bbb-8ccc-000000000001"
+		otherID     = "22222222-aaaa-4bbb-8ccc-000000000002"
+		unmappedID  = "33333333-aaaa-4bbb-8ccc-000000000003"
+		oldStamp    = "2026-01-01T00:00:00.000Z"
+		taggedRow   = `{"conversationId":"` + activeID + `","display":"Now fix alpha","timestamp":1779002000000,"workspace":"/tmp/proj-alpha"}` + "\n"
+		untaggedRow = `{"display":"Now fix alpha","timestamp":1779002000000,"workspace":"/tmp/proj-alpha"}` + "\n"
+		commandRow  = `{"display":"/model","timestamp":1779002000000,"type":"slash_command","workspace":"/tmp/proj-alpha"}` + "\n"
+		// Matches the unmapped session's prompt and its database mtime.
+		fallbackRow = `{"display":"Inspect gamma","timestamp":1779003000000,"workspace":"/tmp/proj-gamma"}` + "\n"
+	)
+	tests := []struct {
+		name          string
+		appended      []string
+		withUnmapped  bool
+		activeUpdates bool
+	}{
+		{name: "tagged prompt", appended: []string{taggedRow}, activeUpdates: true},
+		{name: "untagged row then its tagged copy", appended: []string{untaggedRow, taggedRow}, activeUpdates: true},
+		{name: "untagged slash command", appended: []string{commandRow}},
+		{name: "untagged row names an unmapped session's workspace", appended: []string{fallbackRow}, withUnmapped: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			env := setupSingleAgentTestEnv(t, parser.AgentAntigravityCLI)
+			convDir := filepath.Join(env.antigravityCLIDir, "conversations")
+			require.NoError(t, os.MkdirAll(convDir, 0o755))
+			createAntigravityCLIDisplayStepDB(t, filepath.Join(convDir, activeID+".db"), "Inspect alpha")
+			createAntigravityCLIDisplayStepDB(t, filepath.Join(convDir, otherID+".db"), "Inspect beta")
+			total := 2
+			if tt.withUnmapped {
+				path := filepath.Join(convDir, unmappedID+".db")
+				createAntigravityCLIDisplayStepDB(t, path, "Inspect gamma")
+				promptTime := time.UnixMilli(1779003000000)
+				require.NoError(t, os.Chtimes(path, promptTime, promptTime))
+				total++
+			}
+
+			historyPath := filepath.Join(env.antigravityCLIDir, "history.jsonl")
+			history := `{"conversationId":"` + activeID + `","display":"Inspect alpha","timestamp":1779000000000,"workspace":"/tmp/proj-alpha"}` + "\n" +
+				`{"conversationId":"` + otherID + `","display":"Inspect beta","timestamp":1779001000000,"workspace":"/tmp/proj-beta"}` + "\n"
+			require.NoError(t, os.WriteFile(historyPath, []byte(history), 0o600))
+			runSyncAndAssert(t, env.engine, sync.SyncStats{
+				TotalSessions: total,
+				Synced:        total,
+				Anomalies:     agyCLIUnknownSchemaAnomaly(total),
+			})
+			require.NoError(t, env.db.Update(t.Context(), func(tx *sql.Tx) error {
+				_, err := tx.ExecContext(t.Context(), `UPDATE sessions SET local_modified_at = ?`, oldStamp)
+				return err
+			}))
+			session := func(id string) *db.Session {
+				t.Helper()
+				sess, err := env.db.GetSessionFull(t.Context(), "antigravity-cli:"+id)
+				require.NoError(t, err)
+				require.NotNil(t, sess)
+				require.NotNil(t, sess.LocalModifiedAt)
+				return sess
+			}
+			if tt.withUnmapped {
+				require.Empty(t, session(unmappedID).Cwd, "precondition: nothing names the workspace yet")
+			}
+
+			// Sync between rows, because the CLI writes the two copies of a
+			// prompt separately and a watcher pass can land between them.
+			for i, row := range tt.appended {
+				history += row
+				require.NoError(t, os.WriteFile(historyPath, []byte(history), 0o600))
+				later := time.Now().Add(time.Duration(i+1) * time.Minute)
+				require.NoError(t, os.Chtimes(historyPath, later, later))
+				env.engine.SyncPaths([]string{historyPath})
+			}
+
+			assert.Equal(t, tt.activeUpdates, *session(activeID).LocalModifiedAt != oldStamp,
+				"the active session updates only for its own tagged prompt")
+			assert.Equal(t, oldStamp, *session(otherID).LocalModifiedAt,
+				"watcher sync must not rewrite another session")
+			if tt.withUnmapped {
+				assert.Equal(t, "/tmp/proj-gamma", session(unmappedID).Cwd,
+					"the untagged row must still supply the missing workspace")
+			}
+
+			env.engine.SyncAll(t.Context(), nil)
+			assert.Equal(t, oldStamp, *session(otherID).LocalModifiedAt,
+				"full pass must not rewrite another session")
 		})
 	}
 }

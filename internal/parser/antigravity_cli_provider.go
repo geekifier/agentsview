@@ -803,6 +803,19 @@ func (s antigravityCLISourceSet) sourcesForHistoryChange(
 	return s.sourcesForUntaggedHistoryChange(root)
 }
 
+// IsAntigravityCLISharedMetadataFile reports whether path names one of the
+// Antigravity CLI files that every session under a root shares: history.jsonl
+// or cache/last_conversations.json.
+func IsAntigravityCLISharedMetadataFile(path string) bool {
+	clean := filepath.Clean(path)
+	base := filepath.Base(clean)
+	if base == "history.jsonl" {
+		return true
+	}
+	return base == "last_conversations.json" &&
+		filepath.Base(filepath.Dir(clean)) == "cache"
+}
+
 func (s antigravityCLISourceSet) sourcesForUntaggedHistoryChange(root string) []SourceRef {
 	var sources []SourceRef
 	seen := make(map[string]struct{})
